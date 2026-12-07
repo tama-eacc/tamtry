@@ -1,0 +1,122 @@
+name: rust
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: cargo test and clippy
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: 1.100.0
+          components: clippy
+
+      - name: Test
+        run: |
+          set -euo pipefail
+          export RUSTFLAGS="-D warnings"
+          cargo test --locked -p tamtry-message
+          cargo test --locked -p tamtry-solana --no-default-features --features solana-localnet
+          cargo test --locked -p tamtry-launch-auth
+
+      - name: Clippy
+        run: |
+          set -euo pipefail
+          cargo clippy --locked -p tamtry-message -- -D warnings
+          cargo clippy --locked -p tamtry-solana --no-default-features --features solana-localnet -- -D warnings
+          cargo clippy --locked -p tamtry-launch-auth -- -D warnings
+
+  cluster:
+    name: exactly one cluster feature
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: 1.100.0
+
+      - name: Check each cluster, and reject zero or two
+        run: |
+          set -euo pipefail
+          for cluster in solana-mainnet solana-devnet solana-localnet; do
+            cargo check --locked -p tamtry-solana --no-default-features --features "$cluster"
+          done
+          if cargo check --locked -p tamtry-solana --no-default-features; then
+            echo "a build with no cluster feature must fail" >&2
+            exit 1
+          fi
+          if cargo check --locked -p tamtry-solana --no-default-features --features solana-mainnet,solana-devnet; then
+            echo "a build with two cluster features must fail" >&2
+            exit 1
+          fi
+
+  litesvm:
+    name: create_coin litesvm
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: 1.100.0
+
+      - name: Install Agave 4.3.2
+        run: |
+          set -euo pipefail
+          curl -fsSL -o agave-install-init "https://github.com/anza-xyz/agave/releases/download/v4.3.2/agave-install-init-x86_64-unknown-linux-gnu"
+          echo "924dca1387848a1ff4509b885b02371b78b1bb5843cacf3367ff9342d078ae77  agave-install-init" | sha256sum -c
+          chmod +x agave-install-init
+          ./agave-install-init v4.3.2 --no-modify-path
+          bin="$HOME/.local/share/solana/install/active_release/bin"
+          echo "$bin" >> "$GITHUB_PATH"
+          version="$("$bin/solana" --version)"
+          echo "$version"
+          echo "$version" | grep -F "4.3.2"
+          echo "$version" | grep -F "a2033000"
+
+      - name: Build the localnet program and the CPI probe
+        run: |
+          set -euo pipefail
+          cargo-build-sbf --manifest-path programs/tamtry-solana/Cargo.toml --no-default-features --features solana-localnet
+          cargo-build-sbf --manifest-path tests/create-coin/cpi-probe/Cargo.toml --sbf-out-dir target/fixtures
+          find target -name '*keypair*.json' -delete
+          scripts/check-solana-artifact.sh target/deploy/tamtry_solana.so localnet
+
+      - name: Download pinned SPL programs
+        run: |
+          set -euo pipefail
+          mkdir -p target/fixtures
+          curl -fsSL -o target/fixtures/spl_token.so "https://github.com/solana-program/token/releases/download/program@v3.5.0/spl_token.so"
+          curl -fsSL -o target/fixtures/spl_token_2022.so "https://github.com/solana-program/token-2022/releases/download/program@v11.1.0/spl_token_2022.so"
+          curl -fsSL -o target/fixtures/spl_associated_token_account.so "https://github.com/solana-program/associated-token-account/releases/download/program@v1.1.2/spl_associated_token_account.so"
+          sha256sum -c <<'EOF'
+          18264f491c7e0ad056dd36f42f8de6d1fedf9f044d1f521e714b4dc6b61594b6  target/fixtures/spl_token.so
+          3dde54d202caa2d10514fd58a154df5f26f07643f9f5fd0402ff08084f0cb954  target/fixtures/spl_token_2022.so
+          9ba8d4dfec9ca6ba8480f7f4edcc1a90184271db44e238ea0f09bba47ad2d8a9  target/fixtures/spl_associated_token_account.so
+          EOF
+
+      - name: LiteSVM create_coin
+        run: cargo test --locked --manifest-path tests/create-coin/Cargo.toml

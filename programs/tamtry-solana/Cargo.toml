@@ -1,0 +1,32 @@
+[package]
+name = "tamtry-solana"
+version = "0.1.0"
+edition = "2021"
+description = "Tamtry Solana launchpad, create-coin slice"
+license = "MIT"
+
+[lib]
+crate-type = ["cdylib", "lib"]
+name = "tamtry_solana"
+
+[features]
+# No default cluster. An unflagged build does not compile. Pass exactly one:
+# `--no-default-features --features solana-mainnet` (or devnet, or localnet).
+solana-mainnet = []
+solana-devnet = []
+solana-localnet = []
+no-entrypoint = []
+no-idl = []
+no-log-ix-name = []
+cpi = ["no-entrypoint"]
+idl-build = ["anchor-lang/idl-build", "anchor-spl/idl-build"]
+
+[dependencies]
+tamtry-message = { path = "../../crates/tamtry-message", default-features = false }
+anchor-lang = { version = "1.2.2", features = ["init-if-needed"] }
+anchor-spl = { version = "1.2.2", features = ["token", "token_2022", "associated_token"] }
+sha2 = "0.10"
+solana-instructions-sysvar = "3"
+# Same solana-sdk 3 / spl-pod 0.7 / TLV 0.9 line already locked by anchor-spl 1.2.2.
+spl-tlv-account-resolution = "=0.11.4"
+spl-transfer-hook-interface = "=2.1.0"

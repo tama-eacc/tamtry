@@ -1,0 +1,18 @@
+[package]
+name = "tamtry-cpi-probe"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+solana-account-info = "=3.1.1"
+solana-instruction = "=3.5.1"
+solana-invoke = "=0.5.1"
+solana-program-entrypoint = "=3.1.1"
+solana-program-error = "=3.0.1"
+solana-pubkey = "=4.4.0"

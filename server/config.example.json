@@ -1,0 +1,49 @@
+{
+  "bind": "127.0.0.1:8080",
+  "store_path": "data/launches.json",
+  "issued_nonce_path": "data/issued-nonces.bin",
+  "signer_url": "http://127.0.0.1:9/sign",
+  "operator_pubkey": "REPLACE_WITH_OPERATOR_PUBKEY_HEX",
+  "domain": "launch.example.invalid",
+  "uri": "https://launch.example.invalid",
+  "allowed_origins": ["https://launch.example.invalid"],
+  "trusted_proxy": null,
+  "solana": {
+    "cluster": "localnet",
+    "program": "REPLACE_WITH_SOLANA_PROGRAM_ADDRESS",
+    "quotes": ["REPLACE_WITH_QUOTE_MINT"]
+  },
+  "evm": {
+    "4663": {
+      "name": "robinhood",
+      "program": "REPLACE_WITH_ROBINHOOD_FACTORY_ADDRESS",
+      "quotes": ["REPLACE_WITH_QUOTE_ADDRESS"],
+      "operator": "REPLACE_WITH_EVM_OPERATOR_ADDRESS"
+    },
+    "56": {
+      "name": "bsc",
+      "program": "REPLACE_WITH_BSC_FACTORY_ADDRESS",
+      "quotes": ["REPLACE_WITH_QUOTE_ADDRESS"],
+      "operator": "REPLACE_WITH_BSC_OPERATOR_ADDRESS"
+    },
+    "8453": {
+      "name": "base",
+      "program": "REPLACE_WITH_BASE_FACTORY_ADDRESS",
+      "quotes": ["REPLACE_WITH_QUOTE_ADDRESS"],
+      "operator": "REPLACE_WITH_BASE_OPERATOR_ADDRESS"
+    }
+  },
+  "notes": "Go-live quote allowlist is documentation for the fee multisig, which calls setQuote after deploy. These addresses are not a compiled whitelist. Testnet ids 97 and 84532 stay out of this file so one process does not mix networks. BSC 56 wrapped native WBNB 0xbb4CdB9CBd36B01bD1cBaEBF2De08d9173bc095c is 18 decimals. BSC-USD 0x55d398326f99059fF775485246999027B3197955 is 18 decimals and is Binance-Peg, not official Tether. USDC on BSC 0x8AC76a51cc950d9822D68b83fE1Ad97B32Cd580d is 18 decimals and is Binance-Peg, not Circle native. Base 8453 wrapped native WETH9 0x4200000000000000000000000000000000000006 is 18 decimals. Circle native USDC 0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913 is 6 decimals. BSC testnet 97 WBNB 0xae13d989daC2f0dEbFf460aC112a837C89BAa7cd is 18 decimals. Base Sepolia 84532 Circle test USDC 0x036CbD53842c5426634e7929541eC2318f3dCF7e is 6 decimals. WETH9 predeploy on Base Sepolia uses the same address as Base. Do not whitelist USDbC 0xd9aAEc86B65D86f6A7B5B1b0c42FFA531710b6CA. Ten Circle USDC is 10000000 raw base units, not 10 ether. Do not treat Base USDC as 18 decimals or BSC-USD or BSC-peg USDC as 6.",
+  "limits": {
+    "creator_requests": 20,
+    "creator_window_secs": 600,
+    "ip_requests": 60,
+    "ip_window_secs": 600,
+    "max_open_reservations_per_wallet": 10,
+    "max_challenges_per_ip": 10,
+    "body_max_bytes": 8192,
+    "challenge_ttl_secs": 300,
+    "read_timeout_ms": 5000,
+    "signer_timeout_ms": 5000
+  }
+}

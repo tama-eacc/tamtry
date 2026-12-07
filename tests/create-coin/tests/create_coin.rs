@@ -1,0 +1,644 @@
+//! End-to-end `create_coin` against the real ed25519 precompile, Token-2022,
+//! and WSOL, inside LiteSVM. The create transaction is a v0 message whose
+//! static accounts come from an address lookup table.
+//!
+//! The BPF files are build outputs, not source. From the repo root:
+//!
+//! ```text
+//! cargo-build-sbf --manifest-path programs/tamtry-solana/Cargo.toml \
+//!   --no-default-features --features solana-localnet
+//! cargo-build-sbf --manifest-path tests/create-coin/cpi-probe/Cargo.toml \
+//!   --sbf-out-dir target/fixtures
+//! ```
+//!
+//! Token, Token-2022, and the associated-token program are the public release
+//! binaries in `target/fixtures`. This crate does not deploy or sign anything
+//! on a cluster.
+
+use {
+    ed25519_dalek::{Signer as DalekSigner, SigningKey},
+    litesvm::LiteSVM,
+    sha2::{Digest, Sha256},
+    solana_account::Account,
+    solana_address::Address,
+    solana_address_lookup_table_interface::instruction::{
+        create_lookup_table, extend_lookup_table,
+    },
+    solana_clock::Clock,
+    solana_compute_budget_interface::ComputeBudgetInstruction,
+    solana_instruction::{AccountMeta, Instruction},
+    solana_keypair::Keypair,
+    solana_message::{
+        v0::Message as MessageV0, AddressLookupTableAccount, Message, VersionedMessage,
+    },
+    solana_signer::Signer,
+    solana_system_interface::instruction as system_instruction,
+    solana_transaction::{versioned::VersionedTransaction, Transaction},
+    tamtry_message::{
+        authorization_hash, canonical_message, pack_ed25519_hash, MAX_AUTH_TTL_SECS,
+        SOLANA_LOCALNET_CHAIN_ID, SOLANA_MAINNET_CHAIN_ID,
+    },
+};
+
+const TAMTRY: &str = "CKMBrs9CxEKDFsV5MkwiS3ELFJTEqzZ6bVpyzzEvX9kq";
+const TOKEN: &str = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
+const TOKEN_2022: &str = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb";
+const ASSOCIATED_TOKEN: &str = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL";
+const WSOL: &str = "So11111111111111111111111111111111111111112";
+const ED25519: &str = "Ed25519SigVerify111111111111111111111111111";
+const COMPUTE_BUDGET: &str = "ComputeBudget111111111111111111111111111111";
+const INSTRUCTIONS: &str = "Sysvar1nstructions1111111111111111111111111";
+const SYSTEM: &str = "11111111111111111111111111111111";
+
+const NAME: &str = "doge";
+const TICKER: &str = "DOGE";
+const URI: &str = "https://launch.example.invalid/m";
+const SUPPLY: u64 = 1_000_000;
+const DEPOSIT: u64 = 1_000_000;
+const NOW: i64 = 1_700_000_000;
+
+struct World {
+    svm: LiteSVM,
+    creator: Keypair,
+    operator: SigningKey,
+    probe: Address,
+    lookup: Address,
+    lookup_addresses: Vec<Address>,
+}
+
+fn id(value: &str) -> Address {
+    value.parse().expect("address")
+}
+
+fn bytes(address: &Address) -> [u8; 32] {
+    let raw: &[u8] = address.as_ref();
+    raw.try_into().expect("32 bytes")
+}
+
+fn pda(program: &Address, seeds: &[&[u8]]) -> Address {
+    Address::find_program_address(seeds, program).0
+}
+
+fn ata(owner: &Address, token_program: &Address, mint: &Address) -> Address {
+    pda(
+        &id(ASSOCIATED_TOKEN),
+        &[owner.as_ref(), token_program.as_ref(), mint.as_ref()],
+    )
+}
+
+fn disc(name: &str) -> [u8; 8] {
+    let hash = Sha256::digest(format!("global:{name}").as_bytes());
+    hash[..8].try_into().expect("8 bytes")
+}
+
+fn borsh_string(value: &str) -> Vec<u8> {
+    let raw = value.as_bytes();
+    let mut out = (raw.len() as u32).to_le_bytes().to_vec();
+    out.extend_from_slice(raw);
+    out
+}
+
+fn fixture(name: &str) -> std::path::PathBuf {
+    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target")
+        .join(name)
+}
+
+fn wsol_mint_data() -> Vec<u8> {
+    let mut data = vec![0u8; 82];
+    data[44] = 9;
+    data[45] = 1;
+    data
+}
+
+fn boot() -> World {
+    let mut svm = LiteSVM::new().with_sigverify(true);
+    let tamtry = id(TAMTRY);
+    let token = id(TOKEN);
+    let token_2022 = id(TOKEN_2022);
+    let associated = id(ASSOCIATED_TOKEN);
+    svm.add_program_from_file(tamtry, fixture("deploy/tamtry_solana.so"))
+        .expect("tamtry program");
+    svm.add_program_from_file(token, fixture("fixtures/spl_token.so"))
+        .expect("token program");
+    svm.add_program_from_file(token_2022, fixture("fixtures/spl_token_2022.so"))
+        .expect("token-2022 program");
+    svm.add_program_from_file(
+        associated,
+        fixture("fixtures/spl_associated_token_account.so"),
+    )
+    .expect("associated token program");
+    let probe = Address::new_unique();
+    svm.add_program_from_file(probe, fixture("fixtures/tamtry_cpi_probe.so"))
+        .expect("cpi probe");
+
+    let multisig = Keypair::new();
+    let creator = Keypair::new();
+    svm.airdrop(&multisig.pubkey(), 2_000_000_000).unwrap();
+    svm.airdrop(&creator.pubkey(), 5_000_000_000).unwrap();
+    let rent = svm.minimum_balance_for_rent_exemption(82);
+    svm.set_account(
+        id(WSOL),
+        Account {
+            lamports: rent,
+            data: wsol_mint_data(),
+            owner: token,
+            executable: false,
+            rent_epoch: 0,
+        },
+    )
+    .unwrap();
+
+    let operator = SigningKey::from_bytes(&[9u8; 32]);
+    send_legacy(
+        &mut svm,
+        &[&multisig],
+        vec![Instruction {
+            program_id: tamtry,
+            accounts: vec![
+                AccountMeta::new(multisig.pubkey(), true),
+                AccountMeta::new(pda(&tamtry, &[b"config"]), false),
+                AccountMeta::new_readonly(id(SYSTEM), false),
+            ],
+            data: {
+                let mut data = disc("init").to_vec();
+                data.extend_from_slice(&operator.verifying_key().to_bytes());
+                data
+            },
+        }],
+    );
+
+    let quote = pda(&tamtry, &[b"quote", id(WSOL).as_ref()]);
+    send_legacy(
+        &mut svm,
+        &[&multisig],
+        vec![Instruction {
+            program_id: tamtry,
+            accounts: vec![
+                AccountMeta::new(multisig.pubkey(), true),
+                AccountMeta::new_readonly(pda(&tamtry, &[b"config"]), false),
+                AccountMeta::new_readonly(id(WSOL), false),
+                AccountMeta::new(quote, false),
+                AccountMeta::new_readonly(id(SYSTEM), false),
+            ],
+            data: {
+                let mut data = disc("set_quote").to_vec();
+                data.extend_from_slice(&1u64.to_le_bytes());
+                data.push(1);
+                data
+            },
+        }],
+    );
+
+    let creator_wsol = ata(&creator.pubkey(), &token, &id(WSOL));
+    send_legacy(
+        &mut svm,
+        &[&creator],
+        vec![
+            Instruction {
+                program_id: associated,
+                accounts: vec![
+                    AccountMeta::new(creator.pubkey(), true),
+                    AccountMeta::new(creator_wsol, false),
+                    AccountMeta::new_readonly(creator.pubkey(), false),
+                    AccountMeta::new_readonly(id(WSOL), false),
+                    AccountMeta::new_readonly(id(SYSTEM), false),
+                    AccountMeta::new_readonly(token, false),
+                ],
+                data: vec![1],
+            },
+            system_instruction::transfer(&creator.pubkey(), &creator_wsol, 50_000_000),
+            Instruction {
+                program_id: token,
+                accounts: vec![AccountMeta::new(creator_wsol, false)],
+                data: vec![17],
+            },
+        ],
+    );
+
+    let recent = svm.get_sysvar::<Clock>().slot;
+    let (create_ix, lookup) = create_lookup_table(creator.pubkey(), creator.pubkey(), recent);
+    let lookup_addresses = vec![
+        id(SYSTEM),
+        token,
+        token_2022,
+        associated,
+        id(ED25519),
+        id(COMPUTE_BUDGET),
+        id(INSTRUCTIONS),
+        pda(&tamtry, &[b"config"]),
+        id(WSOL),
+        quote,
+    ];
+    let extend = extend_lookup_table(
+        lookup,
+        creator.pubkey(),
+        Some(creator.pubkey()),
+        lookup_addresses.clone(),
+    );
+    send_legacy(&mut svm, &[&creator], vec![create_ix, extend]);
+    svm.warp_to_slot(recent + 1);
+    let mut clock = svm.get_sysvar::<Clock>();
+    clock.unix_timestamp = NOW;
+    svm.set_sysvar(&clock);
+
+    World {
+        svm,
+        creator,
+        operator,
+        probe,
+        lookup,
+        lookup_addresses,
+    }
+}
+
+fn send_legacy(svm: &mut LiteSVM, signers: &[&Keypair], instructions: Vec<Instruction>) {
+    let payer = signers[0].pubkey();
+    let tx = Transaction::new(
+        signers,
+        Message::new(&instructions, Some(&payer)),
+        svm.latest_blockhash(),
+    );
+    svm.send_transaction(tx).expect("legacy transaction");
+}
+
+struct Launch {
+    mint: Keypair,
+    nonce: [u8; 32],
+    expiry: i64,
+    name: &'static str,
+    ticker: &'static str,
+    signature: [u8; 64],
+    signer: [u8; 32],
+    chain_id: &'static str,
+    /// URI inside the signed preimage.
+    uri: &'static str,
+    /// URI passed to `create_coin`. It matches `uri` unless the test tampers with it.
+    create_uri: &'static str,
+}
+
+fn canonical_for(world: &World, launch: &Launch) -> Vec<u8> {
+    canonical_message(
+        launch.chain_id,
+        &bytes(&id(TAMTRY)),
+        &bytes(&world.creator.pubkey()),
+        &bytes(&launch.mint.pubkey()),
+        &bytes(&id(WSOL)),
+        launch.name,
+        launch.ticker,
+        launch.uri,
+        SUPPLY,
+        DEPOSIT,
+        launch.expiry,
+        &launch.nonce,
+    )
+}
+
+fn authorize(
+    world: &World,
+    mint: &Address,
+    nonce: [u8; 32],
+    expiry: i64,
+    name: &str,
+    ticker: &str,
+) -> ([u8; 64], [u8; 32]) {
+    let signer = world.operator.verifying_key().to_bytes();
+    let message = canonical_message(
+        SOLANA_LOCALNET_CHAIN_ID,
+        &bytes(&id(TAMTRY)),
+        &bytes(&world.creator.pubkey()),
+        &bytes(mint),
+        &bytes(&id(WSOL)),
+        name,
+        ticker,
+        URI,
+        SUPPLY,
+        DEPOSIT,
+        expiry,
+        &nonce,
+    );
+    let signature = world
+        .operator
+        .sign(&authorization_hash(&message))
+        .to_bytes();
+    (signature, signer)
+}
+
+fn launch_for(world: &World, name: &'static str, ticker: &'static str, expiry: i64) -> Launch {
+    let mint = Keypair::new();
+    let mut nonce = [0u8; 32];
+    nonce[..32].copy_from_slice(&mint.pubkey().as_ref()[..32]);
+    let (signature, signer) = authorize(world, &mint.pubkey(), nonce, expiry, name, ticker);
+    Launch {
+        mint,
+        nonce,
+        expiry,
+        name,
+        ticker,
+        signature,
+        signer,
+        chain_id: SOLANA_LOCALNET_CHAIN_ID,
+        uri: URI,
+        create_uri: URI,
+    }
+}
+
+fn create_data(launch: &Launch) -> Vec<u8> {
+    let mut data = disc("create_coin").to_vec();
+    data.extend(borsh_string(launch.name));
+    data.extend(borsh_string(launch.ticker));
+    data.extend(borsh_string(launch.create_uri));
+    data.extend_from_slice(&SUPPLY.to_le_bytes());
+    data.extend_from_slice(&DEPOSIT.to_le_bytes());
+    data.extend_from_slice(&launch.expiry.to_le_bytes());
+    data.extend_from_slice(&launch.nonce);
+    data
+}
+
+fn create_accounts(
+    creator: &Address,
+    mint: &Address,
+    name: &str,
+    ticker: &str,
+    nonce: &[u8; 32],
+) -> Vec<AccountMeta> {
+    let tamtry = id(TAMTRY);
+    let token = id(TOKEN);
+    let token_2022 = id(TOKEN_2022);
+    let pool = pda(&tamtry, &[b"pool", mint.as_ref()]);
+    vec![
+        AccountMeta::new(*creator, true),
+        AccountMeta::new_readonly(pda(&tamtry, &[b"config"]), false),
+        AccountMeta::new_readonly(pda(&tamtry, &[b"quote", id(WSOL).as_ref()]), false),
+        AccountMeta::new_readonly(id(WSOL), false),
+        AccountMeta::new_readonly(tamtry, false),
+        AccountMeta::new(*mint, true),
+        AccountMeta::new(
+            pda(&tamtry, &[b"extra-account-metas", mint.as_ref()]),
+            false,
+        ),
+        AccountMeta::new(pool, false),
+        AccountMeta::new(ata(&pool, &token_2022, mint), false),
+        AccountMeta::new(ata(&pool, &token, &id(WSOL)), false),
+        AccountMeta::new(ata(creator, &token, &id(WSOL)), false),
+        AccountMeta::new(
+            pda(&tamtry, &[b"cooldown", name.as_bytes(), ticker.as_bytes()]),
+            false,
+        ),
+        AccountMeta::new(pda(&tamtry, &[b"nonce", nonce]), false),
+        AccountMeta::new_readonly(token_2022, false),
+        AccountMeta::new_readonly(token, false),
+        AccountMeta::new_readonly(id(ASSOCIATED_TOKEN), false),
+        AccountMeta::new_readonly(id(SYSTEM), false),
+        AccountMeta::new_readonly(id(INSTRUCTIONS), false),
+    ]
+}
+
+fn create_instruction(creator: &Address, launch: &Launch) -> Instruction {
+    Instruction {
+        program_id: id(TAMTRY),
+        accounts: create_accounts(
+            creator,
+            &launch.mint.pubkey(),
+            launch.name,
+            launch.ticker,
+            &launch.nonce,
+        ),
+        data: create_data(launch),
+    }
+}
+
+fn ed25519_instruction(world: &World, launch: &Launch, signature: &[u8; 64]) -> Instruction {
+    Instruction {
+        program_id: id(ED25519),
+        accounts: vec![],
+        data: pack_ed25519_hash(
+            &launch.signer,
+            signature,
+            &authorization_hash(&canonical_for(world, launch)),
+        ),
+    }
+}
+
+fn compile(
+    world: &World,
+    instructions: Vec<Instruction>,
+    signers: &[&Keypair],
+) -> VersionedTransaction {
+    let table = AddressLookupTableAccount {
+        key: world.lookup,
+        addresses: world.lookup_addresses.clone(),
+    };
+    let message = MessageV0::try_compile(
+        &signers[0].pubkey(),
+        &instructions,
+        &[table],
+        world.svm.latest_blockhash(),
+    )
+    .expect("v0 message");
+    let loaded: usize = message
+        .address_table_lookups
+        .iter()
+        .map(|lookup| lookup.writable_indexes.len() + lookup.readonly_indexes.len())
+        .sum();
+    assert!(
+        loaded > 0,
+        "create transaction did not load the lookup table"
+    );
+    VersionedTransaction::try_new(VersionedMessage::V0(message), signers).expect("sign")
+}
+
+fn create_instructions(world: &World, launch: &Launch, signature: &[u8; 64]) -> Vec<Instruction> {
+    vec![
+        ComputeBudgetInstruction::set_compute_unit_limit(1_400_000),
+        ed25519_instruction(world, launch, signature),
+        create_instruction(&world.creator.pubkey(), launch),
+    ]
+}
+
+fn token_amount(account: &Account) -> u64 {
+    u64::from_le_bytes(account.data[64..72].try_into().expect("token amount"))
+}
+
+fn assert_failure(world: &mut World, tx: VersionedTransaction, needle: &str) {
+    let err = world
+        .svm
+        .send_transaction(tx)
+        .expect_err("transaction should fail");
+    let logs = err.meta.logs.join("\n");
+    assert!(
+        logs.contains(needle) || format!("{:?}", err.err).contains(needle),
+        "expected {needle}\nerror: {:?}\n{logs}",
+        err.err
+    );
+}
+
+#[test]
+fn create_coin_on_litesvm() {
+    let mut world = boot();
+    let creator = world.creator.pubkey();
+
+    let bad = launch_for(&world, NAME, TICKER, NOW + 600);
+    let mut bad_sig = bad.signature;
+    bad_sig[63] ^= 0xff;
+    let bad_tx = compile(
+        &world,
+        create_instructions(&world, &bad, &bad_sig),
+        &[&world.creator, &bad.mint],
+    );
+    let bad_err = world
+        .svm
+        .send_transaction(bad_tx)
+        .expect_err("bad signature");
+    let bad_text = format!("{:?}", bad_err.err);
+    assert!(
+        bad_text.contains("InstructionError(1, Custom(2))"),
+        "bad signature should be PrecompileError::InvalidSignature on the ed25519 instruction, got {bad_text}\n{}",
+        bad_err.meta.logs.join("\n")
+    );
+    assert!(world.svm.get_account(&bad.mint.pubkey()).is_none());
+
+    let expired = launch_for(&world, NAME, TICKER, NOW - 1);
+    let expired_tx = compile(
+        &world,
+        create_instructions(&world, &expired, &expired.signature),
+        &[&world.creator, &expired.mint],
+    );
+    assert_failure(&mut world, expired_tx, "AuthorizationExpired");
+
+    let too_long = launch_for(&world, NAME, TICKER, NOW + MAX_AUTH_TTL_SECS + 1);
+    let too_long_tx = compile(
+        &world,
+        create_instructions(&world, &too_long, &too_long.signature),
+        &[&world.creator, &too_long.mint],
+    );
+    assert_failure(&mut world, too_long_tx, "AuthorizationExpired");
+
+    let second = launch_for(&world, "other", "OTHER", NOW + 600);
+    let mut doubled = create_instructions(&world, &second, &second.signature);
+    doubled.insert(1, doubled[1].clone());
+    let doubled_tx = compile(&world, doubled, &[&world.creator, &second.mint]);
+    assert_failure(&mut world, doubled_tx, "BadAuthorization");
+
+    let pair = launch_for(&world, "pair", "PAIR", NOW + 600);
+    let mut two = create_instructions(&world, &pair, &pair.signature);
+    two.push(two[2].clone());
+    let two_tx = compile(&world, two, &[&world.creator, &pair.mint]);
+    assert_failure(&mut world, two_tx, "TwoCoins");
+
+    let via = launch_for(&world, "proxy", "PROXY", NOW + 600);
+    let direct = create_instruction(&creator, &via);
+    let mut probe_accounts = vec![AccountMeta::new_readonly(id(TAMTRY), false)];
+    probe_accounts.extend(direct.accounts.clone());
+    let probe_tx = compile(
+        &world,
+        vec![
+            ComputeBudgetInstruction::set_compute_unit_limit(1_400_000),
+            ed25519_instruction(&world, &via, &via.signature),
+            Instruction {
+                program_id: world.probe,
+                accounts: probe_accounts,
+                data: direct.data,
+            },
+        ],
+        &[&world.creator, &via.mint],
+    );
+    assert_failure(&mut world, probe_tx, "TwoCoins");
+
+    let mut wrong_key = launch_for(&world, "key", "KEY", NOW + 600);
+    let other = SigningKey::from_bytes(&[3u8; 32]);
+    wrong_key.signer = other.verifying_key().to_bytes();
+    wrong_key.signature = other
+        .sign(&authorization_hash(&canonical_for(&world, &wrong_key)))
+        .to_bytes();
+    let wrong_key_tx = compile(
+        &world,
+        create_instructions(&world, &wrong_key, &wrong_key.signature),
+        &[&world.creator, &wrong_key.mint],
+    );
+    assert_failure(&mut world, wrong_key_tx, "BadAuthorization");
+
+    let mut tampered = launch_for(&world, "uri", "URI", NOW + 600);
+    tampered.create_uri = "https://launch.example.invalid/other";
+    let tampered_tx = compile(
+        &world,
+        create_instructions(&world, &tampered, &tampered.signature),
+        &[&world.creator, &tampered.mint],
+    );
+    assert_failure(&mut world, tampered_tx, "BadAuthorization");
+
+    let mut wrong_cluster = launch_for(&world, "cluster", "CLUSTER", NOW + 600);
+    wrong_cluster.chain_id = SOLANA_MAINNET_CHAIN_ID;
+    wrong_cluster.signature = world
+        .operator
+        .sign(&authorization_hash(&canonical_for(&world, &wrong_cluster)))
+        .to_bytes();
+    let wrong_cluster_tx = compile(
+        &world,
+        create_instructions(&world, &wrong_cluster, &wrong_cluster.signature),
+        &[&world.creator, &wrong_cluster.mint],
+    );
+    assert_failure(&mut world, wrong_cluster_tx, "BadAuthorization");
+
+    let creator_wsol = ata(&creator, &id(TOKEN), &id(WSOL));
+    let wsol_before = token_amount(world.svm.get_account(&creator_wsol).as_ref().unwrap());
+    let ok = launch_for(&world, NAME, TICKER, NOW + 600);
+    let ok_tx = compile(
+        &world,
+        create_instructions(&world, &ok, &ok.signature),
+        &[&world.creator, &ok.mint],
+    );
+    let done = world.svm.send_transaction(ok_tx).expect("valid create");
+    assert!(done
+        .logs
+        .iter()
+        .any(|line| line.contains("success") || line.contains("CreateCoin")));
+    let pool = pda(&id(TAMTRY), &[b"pool", ok.mint.pubkey().as_ref()]);
+    let pool_account = world.svm.get_account(&pool).expect("pool");
+    assert_eq!(pool_account.owner, id(TAMTRY));
+    let mint_account = world.svm.get_account(&ok.mint.pubkey()).expect("mint");
+    assert_eq!(mint_account.owner, id(TOKEN_2022));
+    let nonce_account = world
+        .svm
+        .get_account(&pda(&id(TAMTRY), &[b"nonce", &ok.nonce]))
+        .expect("nonce");
+    assert_eq!(nonce_account.owner, id(TAMTRY));
+    let quote_vault = ata(&pool, &id(TOKEN), &id(WSOL));
+    assert_eq!(
+        token_amount(world.svm.get_account(&quote_vault).as_ref().unwrap()),
+        DEPOSIT
+    );
+    assert_eq!(
+        token_amount(world.svm.get_account(&creator_wsol).as_ref().unwrap()),
+        wsol_before - DEPOSIT
+    );
+
+    let replay_mint = Keypair::new();
+    let (replay_sig, replay_signer) = authorize(
+        &world,
+        &replay_mint.pubkey(),
+        ok.nonce,
+        NOW + 600,
+        "replay",
+        "REPLAY",
+    );
+    let replay = Launch {
+        mint: replay_mint,
+        nonce: ok.nonce,
+        expiry: NOW + 600,
+        name: "replay",
+        ticker: "REPLAY",
+        signature: replay_sig,
+        signer: replay_signer,
+        chain_id: SOLANA_LOCALNET_CHAIN_ID,
+        uri: URI,
+        create_uri: URI,
+    };
+    let replay_tx = compile(
+        &world,
+        create_instructions(&world, &replay, &replay.signature),
+        &[&world.creator, &replay.mint],
+    );
+    assert_failure(&mut world, replay_tx, "already in use");
+    assert!(world.svm.get_account(&replay.mint.pubkey()).is_none());
+}

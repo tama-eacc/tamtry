@@ -1,0 +1,3 @@
+[workspace]
+members = ["programs/tamtry-solana", "crates/tamtry-message", "server"]
+resolver = "2"

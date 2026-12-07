@@ -1,0 +1,91 @@
+/target
+**/target
+/keys
+
+# secrets - never commit
+keys/
+*.pem
+*.key
+*keypair*.json
+id_*
+.env
+.env.*
+!.env.example
+!web/.env.example
+*.secret
+wallet*.json
+
+# local tooling
+.nori/
+node_modules/
+
+# web build output
+web/.next/
+web/out/
+web/coverage/
+web/*.tsbuildinfo
+
+# launch authorization store
+data/
+
+# --- hardening for public release (append) ---
+# keys, wallets, seeds
+**/keys/
+*.keystore
+*.jks
+*.p12
+*.pfx
+*.p8
+*.der
+*.crt
+*.asc
+*.gpg
+*.mnemonic
+*.seed
+seed*.txt
+mnemonic*.txt
+*seed-phrase*
+id.json
+**/id.json
+*-keypair.json
+*.keypair.json
+*.keypair
+**/.secret
+.secret*
+
+# environment files (examples stay tracked)
+**/.env
+**/.env.*
+!.env.example
+!**/.env.example
+.envrc
+.npmrc.local
+.netrc
+
+# deploy output that can carry RPC URLs, keys or addresses of real deployments
+evm/broadcast/
+evm/cache/
+evm/out/
+broadcast/
+cache/
+.deployments/
+
+# nonce log and local server state
+issued-nonces*
+*.nonce.log
+server/config.json
+server/config.local.json
+config.local.json
+
+# local tooling and OS junk
+.nori/
+.agenc/
+.grok/
+.cursor/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.log
+.vercel/
+.wrangler/

@@ -1,0 +1,28 @@
+[profile.default]
+src = "src"
+out = "out"
+libs = ["lib"]
+test = "test"
+script = "script"
+solc_version = "0.8.31"
+evm_version = "cancun"
+optimizer = true
+optimizer_runs = 200
+via_ir = true
+isolate = true
+ffi = false
+fs_permissions = [{ access = "read", path = "./src" }]
+
+# Pins (git submodules under evm/lib, recorded in the repo-root .gitmodules):
+#   solc 0.8.31 (the compiler OpenZeppelin Contracts v5.7.0 tests with)
+#   OpenZeppelin Contracts v5.7.0, commit cab19933c33c2ad1d4c7a84864a3601dddfd16f3
+#   forge-std v1.17.0, commit f3dae6e6ee381f25eb6a246f7da9b85c91a68219
+# Cancun is required for TSTORE, which enforces one coin per transaction.
+
+[profile.default.fuzz]
+runs = 256
+
+[profile.default.invariant]
+runs = 32
+depth = 20
+fail_on_revert = true

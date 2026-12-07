@@ -1,0 +1,34 @@
+[package]
+name = "tamtry-launch-auth"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+description = "Tamtry launch authorization server. Holds no operator key."
+
+[dependencies]
+# Canonical authorization bytes shared with the Solana program.
+tamtry-message = { path = "../crates/tamtry-message", features = ["eip712"] }
+# Request and response JSON. Exact versions already used elsewhere in the workspace.
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = "=1.0.154"
+# Solana base58 addresses. Already in the workspace lockfile.
+bs58 = "=0.5.1"
+# Verify Solana creator signatures and operator signatures. Test signer only.
+# 2.2.0 is the latest 2.x line; MSRV 1.81. Not 3.x (newer Rust).
+ed25519-dalek = "=2.2.0"
+# Challenge nonces and authorization nonces.
+getrandom = "=0.2.17"
+# Keccak-256 for EIP-4361 personal-sign hashes and token comparisons.
+# 0.10.9 matches the digest 0.10 line already in the lockfile.
+sha3 = "=0.10.9"
+# Constant-time compare of token hashes.
+subtle = "=2.6.1"
+# Wipe bearer material on drop. Already in the lockfile via dalek.
+zeroize = "=1.9.1"
+# Recover Robinhood (EIP-4361) creator signatures. No default features, so
+# pkcs8/schnorr stay out. ecdsa includes arithmetic and recoverable sign.
+k256 = { version = "=0.13.4", default-features = false, features = ["ecdsa", "std"] }
+
+[dev-dependencies]
+tamtry-solana = { path = "../programs/tamtry-solana", default-features = false, features = ["no-entrypoint", "solana-localnet"] }

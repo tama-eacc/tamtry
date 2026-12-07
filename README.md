@@ -1,0 +1,388 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/logo-dark.svg">
+    <img src="docs/assets/logo-light.svg" alt="Tamtry" width="280">
+  </picture>
+</p>
+
+# Tamtry Launchpad
+
+> ## WARNING: UNAUDITED. DO NOT USE WITH REAL FUNDS.
+>
+> This code has **not** been audited by an independent security firm. It is provided **as is, without any warranty of any kind** (see [LICENSE](LICENSE)). Do not deploy it to a mainnet or use it with real money unless an independent audit has reviewed your exact deployment. Everything in this guide is meant for local development and **testnets**. You are fully responsible for anything you deploy.
+
+Tamtry is an open-source coin launchpad. A creator launches **one coin on one chain**, paired with one asset from that chain's allowlist. Trading uses a constant-product pool inside the coin contract or program (no external DEX). A fixed 3% trade fee is split between the launchpad, the coin creator, the holders, and a buyback-and-burn.
+
+Read [SPEC.md](SPEC.md) for the exact rules and [THREAT_MODEL.md](THREAT_MODEL.md) for the launch-authorization threat model. Report vulnerabilities privately, see [SECURITY.md](SECURITY.md).
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/grok-logomark-light.svg">
+  <img src="docs/assets/grok-logomark-dark.svg" alt="Grok" height="16" align="top">
+</picture> Built with Grok.
+
+## Contents
+
+1. [Architecture](#architecture)
+2. [Supported chains and quote allowlist](#supported-chains-and-quote-allowlist)
+3. [Prerequisites](#prerequisites)
+4. [Install](#install)
+5. [Configuration](#configuration)
+6. [Build and test each component](#build-and-test-each-component)
+7. [Run locally](#run-locally)
+8. [Deploy to testnets](#deploy-to-testnets)
+9. [Add quote tokens through the fee multisig](#add-quote-tokens-through-the-fee-multisig)
+10. [Security notes](#security-notes)
+11. [License](#license)
+
+## Architecture
+
+| Path | What it is |
+|-|-|
+| `programs/tamtry-solana` | Solana program (Anchor, Token-2022 with a transfer hook): `create_coin`, `swap`, claims, buyback crank. |
+| `evm/` | Solidity (Foundry). `TamtryFactory` creates `TamtryCoin` pools with CREATE2. One factory per EVM chain, non-upgradeable. |
+| `crates/tamtry-message` | Canonical launch-authorization encodings shared by the server and the program: SHA-256 plus ed25519 for Solana, EIP-712 plus secp256k1 for EVM. Includes test vectors. |
+| `server/` | Launch authorization server (`tamtry-launch-auth`). It validates a launch request and asks a **remote signer** for the operator signature. It never holds an operator key. |
+| `web/` | Next.js static web client (wallet connect, launch form, swap, docs page). |
+| `tests/create-coin` | LiteSVM integration tests for the Solana `create_coin` path. |
+| `scripts/` | `check-solana-artifact.sh` verifies that a built `.so` contains exactly one cluster id. |
+
+How a launch works:
+
+1. The creator fills in the launch form in the web client and signs a login challenge with their wallet.
+2. The web client calls the launch server (`POST /v1/challenge`, `POST /v1/launch`). The server checks the name, ticker, URI, pair allowlist, rate limits, and the 60-minute same-coin gap, writes a fresh nonce to an append-only file, then asks the remote signer.
+3. The server returns the operator signature. The web client rebuilds the digest itself and verifies the signature before asking the wallet to send anything.
+4. The creator's wallet sends one transaction on the chosen chain. The factory or program verifies the operator signature, the expiry, the nonce, and the chain, then creates the coin and the pool.
+5. The web client reports the result with `POST /v1/launch/confirm`.
+
+## Supported chains and quote allowlist
+
+| Chain | Id / cluster | Notes |
+|-|-|-|
+| Solana | `mainnet`, `devnet`, `localnet` (one cluster per program build) | Mint address ends in `tagc`. |
+| Robinhood Chain | 4663 | Coin address ends in `7a6c`. |
+| BNB Smart Chain | 56 (testnet 97) | Coin address ends in `7a6c`. |
+| Base | 8453 (Sepolia 84532) | Coin address ends in `7a6c`. |
+
+Each chain has its own factory (or program), its own operator key, and its own fee multisig. An authorization is bound to one chain and cannot be replayed on another. Nothing in this repository is deployed for you.
+
+The quote (pair) allowlist is **not compiled into the contracts**. On EVM chains the fee multisig manages it on-chain with `setQuote`. On Solana it is managed with `set_quote`. The addresses below are the intended go-live lists, given as documentation. Always verify addresses yourself before using them.
+
+| Chain | Pair assets |
+|-|-|
+| Solana | WSOL, USDC, and already-circulating stock-token mints (matched by mint address, never by symbol). |
+| Robinhood Chain (4663) | WETH and existing Stock Tokens (addresses filled in by the multisig). |
+| BNB Smart Chain (56) | WBNB `0xbb4CdB9CBd36B01bD1cBaEBF2De08d9173bc095c` (18 decimals), BSC-USD `0x55d398326f99059fF775485246999027B3197955` (18 decimals, Binance-Peg, **not** official Tether), USDC `0x8AC76a51cc950d9822D68b83fE1Ad97B32Cd580d` (18 decimals, Binance-Peg, **not** Circle native). |
+| Base (8453) | WETH9 `0x4200000000000000000000000000000000000006` (18 decimals), Circle native USDC `0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913` (**6 decimals**). Do **not** whitelist USDbC. |
+| BSC testnet (97) | WBNB `0xae13d989daC2f0dEbFf460aC112a837C89BAa7cd` (18 decimals). |
+| Base Sepolia (84532) | WETH9 `0x4200000000000000000000000000000000000006`, Circle test USDC `0x036CbD53842c5426634e7929541eC2318f3dCF7e` (6 decimals). |
+
+Amounts (`minDeposit`, `pairDeposit`) are always **raw token base units**. Ten Circle USDC is `10000000`, not `10 ether`.
+
+## Prerequisites
+
+| Tool | Version used by CI | Needed for |
+|-|-|-|
+| Git | any recent | clone with submodules |
+| Rust | 1.100.0 (`rustup toolchain install 1.100.0`) | `tamtry-message`, the Solana program, the server |
+| Node.js and npm | Node 22.x, npm 10.9.9 | `web/` |
+| Foundry | v1.9.0 (`foundryup`) | `evm/` (solc 0.8.31 is downloaded by Foundry) |
+| Agave / Solana CLI | 4.3.2 (provides `cargo-build-sbf`, `solana`) | building and deploying the Solana program, LiteSVM tests |
+| Python 3 | any recent | `scripts/check-solana-artifact.sh` |
+| A hardware wallet or keystore | | signing testnet deploy transactions |
+
+The EVM contracts depend on two git submodules (OpenZeppelin Contracts v5.7.0 and forge-std v1.17.0), both pinned to public upstream commits.
+
+## Install
+
+```bash
+git clone --recurse-submodules https://github.com/<your-account>/tamtry.git
+cd tamtry
+# If you cloned without --recurse-submodules:
+git submodule update --init --recursive
+
+# Web dependencies. Scripts are disabled on purpose.
+cd web && npm ci --ignore-scripts && cd ..
+
+# Rust and Foundry dependencies are fetched on first build.
+```
+
+## Configuration
+
+Nothing secret belongs in this repository or in any `NEXT_PUBLIC_*` variable. Public values go in environment variables for the web build. Secrets (bearer tokens for the signer) go in the environment of the server process only. Operator **private keys never touch the server or the web client**: they live in a hardware wallet, KMS/HSM, or an external signer service.
+
+### Web client: environment variables
+
+Copy `web/.env.example` to `web/.env.local` and fill in only what you need. Every variable is public (it ends up in the browser bundle). Empty values keep that chain in a "coming soon" state and the wallet is never asked to sign.
+
+| Variable | Meaning |
+|-|-|
+| `NEXT_PUBLIC_TAMTRY_DEMO` | `1` shows labeled DEMO rows. Leave unset otherwise. |
+| `NEXT_PUBLIC_TAMTRY_AUTH_URL` | Launch authorization server URL. HTTPS, or `http://127.0.0.1:<port>` for a local proxy. |
+| `NEXT_PUBLIC_TAMTRY_AUTH_DOMAIN`, `NEXT_PUBLIC_TAMTRY_AUTH_URI` | Domain and URI used in the wallet login message. Must match the server config `domain` and `uri`. |
+| `NEXT_PUBLIC_TAMTRY_OPERATOR_PUBKEY` | 32-byte ed25519 Solana operator public key (hex). |
+| `NEXT_PUBLIC_TAMTRY_SOLANA_RPC_URL`, `NEXT_PUBLIC_TAMTRY_SOLANA_PROGRAM_ID` | Solana RPC and the deployed program id. |
+| `NEXT_PUBLIC_SOLANA_CLUSTER` | `mainnet`, `devnet`, or `localnet`. Must match the program build and the server. |
+| `NEXT_PUBLIC_TAMTRY_SOLANA_QUOTES` | JSON array of `{symbol,address,decimals,tokenProgram,wrapNative}`. |
+| `NEXT_PUBLIC_SOLANA_ADDRESS_LOOKUP_TABLE` | Address lookup table for `create_coin` (see `web/scripts/address-lookup-table.md`). Empty keeps signing closed. |
+| `NEXT_PUBLIC_TAMTRY_<CHAIN>_RPC_URL` | RPC for the chain. `<CHAIN>` is `BSC`, `BASE`, `BSC_TESTNET`, or `BASE_SEPOLIA`. Robinhood uses `NEXT_PUBLIC_TAMTRY_ROBINHOOD_RPC_URL`. |
+| `NEXT_PUBLIC_TAMTRY_<CHAIN>_FACTORY_ADDRESS` | Deployed factory address on that chain. |
+| `NEXT_PUBLIC_TAMTRY_<CHAIN>_FEE_MULTISIG` | The fee multisig address for that chain. |
+| `NEXT_PUBLIC_TAMTRY_<CHAIN>_OPERATOR` | 20-byte operator address for that chain. |
+| `NEXT_PUBLIC_TAMTRY_<CHAIN>_QUOTES` | JSON array of `{symbol,address,decimals,wrapNative}` for that chain. |
+| `NEXT_PUBLIC_TAMTRY_INDEXER_URL` | Optional indexer. |
+| `NEXT_PUBLIC_TAMTRY_IMAGE_HOSTS` | Comma-separated https hosts allowed for coin images. |
+
+Rules enforced by the web client: RPC and auth URLs must not contain API keys (use a keyless endpoint or a same-origin proxy), and a production build rejects `localhost` and `127.0.0.1`. A testnet stays hidden until one of its variables is set, and signing stays off until that chain's factory, chain id, operator, and quotes are all set. The Content-Security-Policy `connect-src` is generated into `web/out/_headers` at build time, so **rebuild after changing any variable**.
+
+Example for BSC testnet (all values are placeholders):
+
+```bash
+NEXT_PUBLIC_TAMTRY_AUTH_URL=http://127.0.0.1:8080
+NEXT_PUBLIC_TAMTRY_AUTH_DOMAIN=localhost
+NEXT_PUBLIC_TAMTRY_AUTH_URI=http://localhost:3000
+NEXT_PUBLIC_TAMTRY_BSC_TESTNET_RPC_URL=<a keyless BSC testnet RPC URL>
+NEXT_PUBLIC_TAMTRY_BSC_TESTNET_FACTORY_ADDRESS=<your testnet factory>
+NEXT_PUBLIC_TAMTRY_BSC_TESTNET_FEE_MULTISIG=<your testnet fee multisig>
+NEXT_PUBLIC_TAMTRY_BSC_TESTNET_OPERATOR=<your testnet operator address>
+NEXT_PUBLIC_TAMTRY_BSC_TESTNET_QUOTES='[{"symbol":"WBNB","address":"0xae13d989daC2f0dEbFf460aC112a837C89BAa7cd","decimals":18,"wrapNative":true}]'
+```
+
+### Launch server: config file and environment
+
+Copy `server/config.example.json` to a file **outside the repository** (for example `/etc/tamtry/config.json`, or any path that is not tracked) and replace every `REPLACE_WITH_...` placeholder. The file never contains secrets. Unknown fields are rejected.
+
+| Key | Meaning |
+|-|-|
+| `bind` | Address to listen on, for example `127.0.0.1:8080`. Plain HTTP. Put a TLS reverse proxy in front and do not expose this port. |
+| `store_path` | JSON file for launch reservations, for example `data/launches.json`. |
+| `issued_nonce_path` | **Pre-created** empty append-only file for authorization nonces, for example `data/issued-nonces.bin`. Must be writable and must differ from `store_path`. Create it with `mkdir -p data && : > data/issued-nonces.bin`. Back it up and never delete it while signing is on. |
+| `signer_url`, `operator_pubkey` | Remote ed25519 signer URL for Solana and its public key (hex). |
+| `domain`, `uri`, `allowed_origins` | Login domain, URI, and CORS allowlist (no `*`). |
+| `trusted_proxy` | One reverse-proxy IP whose forwarded client address is trusted, or `null`. |
+| `solana` | `{ "cluster", "program", "quotes" }` for the Solana program. |
+| `evm` | Object keyed by decimal chain id (`4663`, `56`, `97`, `8453`, `84532`). Each entry: `name`, `program` (factory address), `quotes` (addresses, or `{address,decimals,symbol}` objects), `operator`, optional `signer_url`. |
+| `limits` | Rate limits, body size, and timeouts. |
+
+One process must not mix mainnet ids (`56`, `8453`, `4663`) with testnet ids (`97`, `84532`), and two chains must not share an operator. Use **a separate config file for testnets**. The server refuses to start on a partial or inconsistent configuration.
+
+Secrets and overrides come from the environment only:
+
+| Variable | Meaning |
+|-|-|
+| `TAMTRY_SIGNER_BEARER` | Bearer token sent to the Solana remote signer. **Required.** |
+| `TAMTRY_SIGNER_URL`, `TAMTRY_OPERATOR_PUBKEY`, `TAMTRY_BIND`, `TAMTRY_STORE_PATH` | Optional overrides of the matching config keys. |
+| `TAMTRY_ISSUED_NONCE_PATH` | Overrides `issued_nonce_path`. |
+| `TAMTRY_WATCHER_TOKEN` | Optional token for the confirm watcher endpoint. |
+| `TAMTRY_BSC_TESTNET_OPERATOR`, `TAMTRY_BSC_TESTNET_SIGNER_URL`, `TAMTRY_BSC_TESTNET_SIGNER_BEARER` | Operator address, remote signer URL, and bearer for BSC testnet (97). |
+| `TAMTRY_BASE_SEPOLIA_OPERATOR`, `TAMTRY_BASE_SEPOLIA_SIGNER_URL`, `TAMTRY_BASE_SEPOLIA_SIGNER_BEARER` | The same three for Base Sepolia (84532). |
+| `TAMTRY_BSC_*`, `TAMTRY_BASE_*`, `TAMTRY_ROBINHOOD_*` | The same three for BSC (56), Base (8453), and Robinhood (4663). |
+| `TAMTRY_EVM_OPERATOR_<id>`, `TAMTRY_EVM_SIGNER_URL_<id>`, `TAMTRY_EVM_SIGNER_BEARER_<id>` | Generic per-chain-id form, for example `_97`. |
+
+The server asks the signer over HTTP and **does not ship a signer**. You must provide an external HTTP signer for each key that fronts a hardware wallet or a KMS/HSM. The signer must re-validate every field before it signs. The request fields are described in `server/src/signer.rs` (ed25519) and `server/src/evm_signer.rs` (EIP-712), and the checklist is in `THREAT_MODEL.md`. Tests use an in-memory key that is compiled only for `cargo test`.
+
+## Build and test each component
+
+### Message crate
+
+```bash
+cargo test --locked -p tamtry-message
+cargo clippy --locked -p tamtry-message -- -D warnings
+```
+
+### Solana program
+
+The program has no default cluster. Pass exactly one cluster feature.
+
+```bash
+cargo test --locked -p tamtry-solana --no-default-features --features solana-localnet
+cargo clippy --locked -p tamtry-solana --no-default-features --features solana-localnet -- -D warnings
+
+# Build the on-chain artifact (needs the Agave toolchain)
+cargo-build-sbf --manifest-path programs/tamtry-solana/Cargo.toml \
+  --no-default-features --features solana-devnet
+# Confirm the build contains exactly one cluster id
+scripts/check-solana-artifact.sh target/deploy/tamtry_solana.so devnet
+```
+
+Integration tests with LiteSVM need the SBF artifacts. CI builds `tamtry-solana` with `--features solana-localnet` and the CPI probe, downloads pinned SPL program binaries (SHA-256 checked), then runs `cargo test --locked --manifest-path tests/create-coin/Cargo.toml`. See `.github/workflows/rust.yml` for the exact steps.
+
+### Launch server
+
+```bash
+cargo test --locked -p tamtry-launch-auth
+cargo clippy --locked -p tamtry-launch-auth -- -D warnings
+cargo build --locked --release -p tamtry-launch-auth
+```
+
+### EVM contracts
+
+```bash
+cd evm
+forge build
+forge test
+```
+
+### Web client
+
+```bash
+cd web
+npm ci --ignore-scripts
+node scripts/check-peers.mjs
+npm run lint
+npm run typecheck
+npm test
+npm run build      # static export to web/out
+```
+
+## Run locally
+
+### 1. Web client in development
+
+```bash
+cd web
+cp .env.example .env.local        # fill in public values, or set NEXT_PUBLIC_TAMTRY_DEMO=1 to browse with DEMO rows
+npm run dev                       # http://localhost:3000
+```
+
+With `NEXT_PUBLIC_TAMTRY_DEMO=1` and no chain variables you can explore the interface; wallets are never asked to sign for an unconfigured chain. A production `npm run build` rejects localhost URLs by design.
+
+### 2. Launch authorization server
+
+```bash
+cp server/config.example.json /path/outside/repo/config.json   # edit the placeholders
+mkdir -p data && : > data/issued-nonces.bin                     # path from issued_nonce_path
+export TAMTRY_SIGNER_BEARER='<token your remote signer expects>'
+cargo run --locked --release -p tamtry-launch-auth -- /path/outside/repo/config.json
+```
+
+The server prints `listening` once it has loaded the config, connected to its signer(s), and opened the nonce file. It exits with a short error class (`config`, `store`, `signer`, `bind`, or `usage`) if anything is wrong. It needs a reachable remote signer for Solana and for every EVM chain you configured. For a local test, run your own signer stub that follows the field checks in `server/src/signer.rs` and `server/src/evm_signer.rs`, using a **throwaway testnet-only key**. Never reuse that key anywhere else.
+
+Point `NEXT_PUBLIC_TAMTRY_AUTH_URL` of the web client at the server (`http://127.0.0.1:8080` for local work), and make sure `NEXT_PUBLIC_TAMTRY_AUTH_DOMAIN` and `NEXT_PUBLIC_TAMTRY_AUTH_URI` match the config `domain` and `uri`.
+
+### 3. A local EVM chain
+
+You can run the Foundry test suite without any network. To try the factory against a local node, start `anvil --chain-id 31337` and deploy there. The server and web client only accept the chain ids listed above, so the local node is for contract work only.
+
+## Deploy to testnets
+
+These are manual operator steps. The repository ships no deploy script that broadcasts transactions, on purpose. Use **testnet-only** keys and testnet funds (faucets), never keys you use elsewhere. Prefer an encrypted Foundry keystore (`cast wallet import`) or a hardware wallet over pasting a private key into a shell.
+
+You need for each EVM testnet:
+
+* a **deployer** account with testnet gas,
+* an **operator** EOA (this key signs launch authorizations; it must be a plain EOA, not a contract, and not the fee multisig),
+* a **fee multisig** address (a Safe, or for a throwaway test any other EOA different from the operator),
+* the chain's wrapped native token address (WBNB or WETH9).
+
+### BSC testnet (chain id 97)
+
+1. Get test BNB from the BNB Chain testnet faucet.
+2. Run the tests, then deploy the factory. The constructor is `(operator, multisig, wrappedNative, chainId)`:
+
+   ```bash
+   cd evm
+   forge test
+   forge create src/TamtryFactory.sol:TamtryFactory \
+     --rpc-url <BSC testnet RPC URL> \
+     --account <your foundry keystore name> \
+     --broadcast \
+     --constructor-args <OPERATOR_EOA> <FEE_MULTISIG> 0xae13d989daC2f0dEbFf460aC112a837C89BAa7cd 97
+   ```
+
+   Record the `Deployed to:` address. The factory reverts with `WrongChain` if the last argument does not equal the RPC's chain id.
+3. From the **fee multisig** account, enable the WBNB quote with a raw-unit minimum (see [Add quote tokens](#add-quote-tokens-through-the-fee-multisig)).
+4. Configure the server (a testnet-only config with just chain `97`) and set `TAMTRY_BSC_TESTNET_OPERATOR`, `TAMTRY_BSC_TESTNET_SIGNER_URL`, and `TAMTRY_BSC_TESTNET_SIGNER_BEARER`. The operator address must match the factory's `operator`.
+5. Set the `NEXT_PUBLIC_TAMTRY_BSC_TESTNET_*` variables in `web/.env.local` and rebuild or restart the web client.
+6. Open the launch page, choose BNB Smart Chain testnet, and launch a test coin with a small deposit.
+
+### Base Sepolia (chain id 84532)
+
+1. Get Sepolia ETH from a Base Sepolia faucet.
+2. Deploy with the WETH9 predeploy as the wrapped native:
+
+   ```bash
+   cd evm
+   forge create src/TamtryFactory.sol:TamtryFactory \
+     --rpc-url <Base Sepolia RPC URL> \
+     --account <your foundry keystore name> \
+     --broadcast \
+     --constructor-args <OPERATOR_EOA> <FEE_MULTISIG> 0x4200000000000000000000000000000000000006 84532
+   ```
+
+3. From the fee multisig account, enable `WETH9` and, if you want a stable pair, Circle test USDC `0x036CbD53842c5426634e7929541eC2318f3dCF7e` (6 decimals, so ten USDC is `10000000`).
+4. Configure the server with chain `84532` and `TAMTRY_BASE_SEPOLIA_*`, then the web client with `NEXT_PUBLIC_TAMTRY_BASE_SEPOLIA_*`.
+
+### Solana devnet
+
+1. Install the Agave CLI, create or import a **devnet-only** keypair outside this repository, and request an airdrop: `solana config set --url devnet`, `solana airdrop 2`.
+2. Generate a new program keypair, put its public key into `declare_id!(...)` in `programs/tamtry-solana/src/lib.rs`, and rebuild. The id compiled into the program must equal the id you deploy to:
+
+   ```bash
+   solana-keygen new --outfile <path outside the repo>/tamtry-devnet-program.json --no-bip39-passphrase   # devnet only
+   solana address -k <path outside the repo>/tamtry-devnet-program.json
+   # edit declare_id!, then:
+   cargo-build-sbf --manifest-path programs/tamtry-solana/Cargo.toml \
+     --no-default-features --features solana-devnet
+   scripts/check-solana-artifact.sh target/deploy/tamtry_solana.so devnet
+   ```
+
+3. Deploy: `solana program deploy target/deploy/tamtry_solana.so --program-id <path outside the repo>/tamtry-devnet-program.json`.
+4. Call `init(operator)` once with the **multisig** account as signer. `operator` must be your Solana operator public key and must differ from the multisig. The repository has no `init` command-line client. Use an Anchor client or script of your own (the instruction layout is in `programs/tamtry-solana/src/lib.rs`). Then call `set_quote(min_deposit, enabled)` for each quote mint (for example WSOL).
+5. Create the address lookup table described in `web/scripts/address-lookup-table.md`. Run `node web/scripts/print-address-lookup-table.mjs <PROGRAM_ID>` to print the addresses and the `solana address-lookup-table` commands. Freeze the table once it is complete.
+6. Configure the server: `solana.cluster = "devnet"`, `solana.program`, `solana.quotes`, `operator_pubkey`, and `signer_url`. Configure the web client: `NEXT_PUBLIC_SOLANA_CLUSTER=devnet`, `NEXT_PUBLIC_TAMTRY_SOLANA_RPC_URL`, `NEXT_PUBLIC_TAMTRY_SOLANA_PROGRAM_ID`, `NEXT_PUBLIC_TAMTRY_OPERATOR_PUBKEY`, `NEXT_PUBLIC_TAMTRY_SOLANA_QUOTES`, and `NEXT_PUBLIC_SOLANA_ADDRESS_LOOKUP_TABLE`.
+7. Launch a test coin from the web client with a devnet wallet. The mint keypair must have an address ending in `tagc`; the web client grinds it in a same-origin browser worker (`web/workers/tagc.worker.ts`), so a launch can take a while on a slow device.
+
+Mainnet deployment is out of scope for this guide. It additionally needs hardware-backed multisigs for the owner and fee roles, a KMS/HSM operator signer, monitoring of the operator events, and an independent security audit. See `SPEC.md` ("Before mainnet").
+
+## Add quote tokens through the fee multisig
+
+A quote token is a pair asset creators may launch against. Only the fee multisig can change the list, and changes never touch existing pools.
+
+### EVM chains
+
+Call `setQuote(address asset, uint256 minDeposit, bool enabled)` on the factory **from the fee multisig** (for a Safe, create a transaction in the Safe app with the factory as the target, or use `cast calldata` to produce the data):
+
+```bash
+# Enable Binance-Peg BSC-USD (18 decimals) with a minimum of 10 tokens = 10 * 10^18 base units
+cast calldata "setQuote(address,uint256,bool)" \
+  0x55d398326f99059fF775485246999027B3197955 10000000000000000000 true
+
+# Enable Circle USDC on Base (6 decimals) with a minimum of 10 USDC = 10000000 base units
+cast calldata "setQuote(address,uint256,bool)" \
+  0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913 10000000 true
+
+# Disable a quote (stops new launches only)
+cast calldata "setQuote(address,uint256,bool)" <asset> <anyNonZeroMinOrZero> false
+```
+
+Rules enforced on-chain: only the immutable fee multisig may call it; the asset must be a contract, not the zero address, not the factory, not a coin; `enabled` requires a non-zero `minDeposit`. Fee-on-transfer tokens are rejected at launch by a balance-delta check. `minDeposit` is in raw base units, so check the token's decimals first.
+
+### Solana
+
+Call `set_quote(min_deposit, enabled)` with the multisig as signer and the quote mint as the account. Amounts are in the mint's base units. Match by mint address, never by symbol.
+
+### Keep the off-chain lists in sync
+
+After changing the on-chain list, add or remove the same address in:
+
+1. the server config: the chain's `quotes` array (with `decimals` for EVM entries),
+2. the web client: `NEXT_PUBLIC_TAMTRY_<CHAIN>_QUOTES` (then rebuild).
+
+The off-chain lists only control what the UI and server offer. The contract is the final authority and rejects anything not enabled by the multisig.
+
+## Security notes
+
+* **Unaudited.** No independent audit has been done. See the warning at the top.
+* Keys never belong in this repository. `.gitignore` blocks common key, seed, and `.env` patterns, but it is not a safety net. Do not commit key material, broadcast logs, or configs that contain real addresses you want to keep private.
+* The operator key must live in a hardware wallet or KMS/HSM behind a signer that re-validates every request. A leaked operator key is rotated with `rotateOperator` (48-hour delay for the replacement) or stopped immediately with `revokeOperator`. Details are in `SPEC.md`.
+* The fee multisig and the Ownable owner should be Safes with a threshold of at least 2-of-3 and hardware signers.
+* The server must not be reachable from the public internet except through a TLS reverse proxy.
+* Keep the append-only nonce file (`issued_nonce_path`) safe and backed up. The server refuses to start without it.
+* Post-quantum: launch authorizations use ed25519 (Solana) and secp256k1 (EVM) signatures, which a large quantum computer would break. Hashes are fine. See [docs/POST_QUANTUM.md](docs/POST_QUANTUM.md) for the threat model, limits, and migration plan. Tamtry is not "quantum-proof".
+* Report vulnerabilities privately, see [SECURITY.md](SECURITY.md).
+
+## License
+
+MIT, see [LICENSE](LICENSE).
+
+Grok and the Grok logo are trademarks of SpaceX Super Intelligence LLC. The logo is used unmodified, only to credit Grok, and does not imply endorsement or sponsorship. Source: <https://x.ai/brand>.

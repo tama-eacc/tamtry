@@ -1,0 +1,83 @@
+use anchor_lang::prelude::*;
+
+#[account]
+#[derive(InitSpace)]
+pub struct Config {
+    pub multisig: Pubkey,
+    pub operator: Pubkey,
+    pub bump: u8,
+}
+
+#[account]
+#[derive(InitSpace)]
+pub struct QuoteEntry {
+    pub mint: Pubkey,
+    pub min_deposit: u64,
+    pub enabled: bool,
+    pub bump: u8,
+}
+
+#[account]
+#[derive(InitSpace)]
+pub struct Cooldown {
+    pub last_launch: i64,
+    pub launched: bool,
+    pub bump: u8,
+}
+
+#[account]
+#[derive(InitSpace)]
+pub struct UsedNonce {
+    pub bump: u8,
+}
+
+#[account]
+#[derive(InitSpace)]
+pub struct Pool {
+    pub creator: Pubkey,
+    pub mint: Pubkey,
+    pub quote_mint: Pubkey,
+    pub coin_vault: Pubkey,
+    pub quote_vault: Pubkey,
+    #[max_len(32)]
+    pub name: String,
+    #[max_len(10)]
+    pub ticker: String,
+    #[max_len(200)]
+    pub uri: String,
+    pub supply_whole: u64,
+    pub coin_reserve: u64,
+    pub quote_reserve: u64,
+    pub protocol_owed: u64,
+    pub creator_owed: u64,
+    pub holder_owed: u64,
+    pub buyback_owed: u64,
+    /// Quote atoms credited per `balance * weight_bps`, scaled by `INDEX_PRECISION`.
+    pub holder_index: u128,
+    /// Sum of `balance * checkpoint_weight_bps` across holder accounts.
+    pub holder_weighted: u128,
+    /// Holder-pot atoms not yet represented in `holder_index`.
+    pub holder_unallocated: u64,
+    pub created_at: i64,
+    /// 1 while a token CPI is in progress. Serialized before the CPI.
+    pub busy: u8,
+    pub bump: u8,
+}
+
+#[account]
+#[derive(InitSpace, Debug, PartialEq, Eq)]
+pub struct Holder {
+    pub owner: Pubkey,
+    pub mint: Pubkey,
+    /// Coins this owner holds. The transfer hook updates this on every move.
+    /// `swap` and `claim_holder` read it and do not reread one token account.
+    pub balance: u64,
+    /// Weight in bps from the last checkpoint. 10_000 is 1x, 20_000 is 2x.
+    pub weight_bps: u64,
+    /// Unix time the hold clock started. Zero when the position is empty.
+    pub hold_since: i64,
+    pub index_paid: u128,
+    /// Settled quote atoms waiting for `claim_holder`.
+    pub pending: u64,
+    pub bump: u8,
+}

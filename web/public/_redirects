@@ -1,0 +1,5 @@
+# Cloudflare Pages. The static export emits /coin/index.html.
+# Unknown mint and contract addresses stay on that shell and the
+# client reads the real path. The address is never treated as a program id.
+/coin/*  /coin/index.html  200
+/coin/*/*  /coin/index.html  200
