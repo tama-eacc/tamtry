@@ -258,8 +258,9 @@ chain.
 
 If a bearer leaks, the thief can ask that signer to sign until the signer
 refuses them. The signer must check the bearer with a constant-time compare
-and must re-check every field itself. Solana has no operator-rotation
-instruction and stores the operator at `init`. The factory operator is rotated with `rotateOperator`. That call revokes the
+and must re-check every field itself. On Solana the multisig calls
+`revoke_operator` (immediate stop) or `rotate_operator` (immediate stop plus a
+48-hour proposal that anyone completes with `apply_operator`). The factory operator is rotated with `rotateOperator`. That call revokes the
 current key in the same transaction, so launches stop immediately, then starts
 a fresh 48-hour proposal. `proposeOperator` reverts `OperatorStillActive`
 while an operator is still live. The owner can also call `revokeOperator`

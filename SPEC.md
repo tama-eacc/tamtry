@@ -194,6 +194,8 @@ The crank can be called by anyone. The crank buys the coin in the same pool, the
 
 The caller sets the maximum amount of pair asset to spend and the minimum amount of coin that must be bought. If the price is worse than that limit, the transaction reverts. One crank may not spend more than the balance of that coin's vault.
 
+One crank also spends at most 1% of the pool's pair-asset reserve, and a pool can be cranked at most once every 600 seconds. A crank is a predictable buy that anyone can trigger. Without these limits, one transaction could buy, crank the whole vault with no minimum, and sell, keeping most of the vault. A 1% crank moves the spot price by about 2%, which is less than the 3% + 3% fee of a round trip, so that sandwich loses money. The interval stops capped cranks from being chained inside one transaction or one block. Spreading the attack over several intervals means holding an open position for at least 10 minutes per step. This is a mitigation, not a proof: a patient trader can still position ahead of expected cranks, as with any public buyback.
+
 ## Vaults
 
 * The 20% launchpad share accumulates as the pair asset in the program vault. It can only be withdrawn through the multisig. There is no hot key for withdrawal.
@@ -206,13 +208,16 @@ The program only exposes these instructions.
 
 | Instruction | Who | Result |
 |---|---|---|
-| `init` | multisig | Once. Stores the fee multisig, the authorization key, and an empty whitelist. |
-| `set_quote` | multisig | Adds or disables a pair asset, plus its minimum deposit. Existing pools are unchanged. |
-| `create_coin` | creator and `tagc` keypair | Checks the authorization, the 60-minute gap, and the whitelist. Creates the mint and the pool. Name, ticker, and URI go into the pool account. The deposit of the existing pair token is drawn from the creator's account. The mint, freeze, hook, and metadata authorities are revoked. The Token-2022 transfer hook and metadata are installed on the mint. |
+| `init` | multisig, co-signed by the program upgrade authority | Once. Stores the fee multisig, the authorization key, and an empty whitelist. The upgrade-authority check stops a third party from calling `init` first after deploy. |
+| `set_quote` | multisig | Adds or disables a pair asset, plus its minimum deposit. Existing pools are unchanged. A Token-2022 pair asset is refused unless its only extensions are metadata (no transfer fee, hook, permanent delegate, default-frozen state, and so on). |
+| `revoke_operator` | multisig | Emergency stop. Sets the operator to the zero key and clears any pending proposal. `create_coin` then fails with `NoOperator`. |
+| `rotate_operator` | multisig | Revokes the current operator in the same instruction and proposes a new one on a 48-hour clock. The candidate cannot be the zero key, the multisig, or the current operator. |
+| `apply_operator` | anyone | After the 48 hours, installs the pending operator. |
+| `create_coin` | creator and `tagc` keypair | Checks the authorization, the 60-minute gap, and the whitelist. Creates the mint and the pool. Name, ticker, and URI go into the pool account. The deposit of the existing pair token is drawn from the creator's account, and the pool vault must then hold exactly the deposit. Fails with `NoOperator` while the operator is revoked. The mint, freeze, hook, and metadata authorities are revoked. The Token-2022 transfer hook and metadata are installed on the mint. |
 | `swap` | anyone | Buy or sell. Takes 3% and splits it. |
 | `claim_holder` | holder | Withdraws the holder's entitlement. |
 | `claim_creator` | that coin's creator | Withdraws the 20% dev share. |
-| `crank_buyback` | anyone | Buys then burns, with no fee. |
+| `crank_buyback` | anyone | Buys then burns, with no fee. At most 1% of the pair reserve per crank, and one crank per 600 seconds. |
 | `withdraw_protocol` | multisig | Withdraws the 20% launchpad share. |
 
 There is no instruction to withdraw liquidity, mint more, change the creator, change the percentages, or create a coin on another chain.
