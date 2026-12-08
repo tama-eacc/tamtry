@@ -75,6 +75,10 @@ jobs:
             echo "a build with two cluster features must fail" >&2
             exit 1
           fi
+          if cargo check --locked -p tamtry-hook --no-default-features --features solana-mainnet,solana-devnet; then
+            echo "a hook build with two cluster features must fail" >&2
+            exit 1
+          fi
 
   litesvm:
     name: create_coin litesvm
