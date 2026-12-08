@@ -1,6 +1,6 @@
 # Tamtry Launchpad: program specification
 
-Status: accepted. The Solana program slice lives in `programs/tamtry-solana`: swap, transfer hook, and Token-2022 metadata on the mint. Nothing is deployed to mainnet. This specification has not been independently audited.
+Status: accepted. The Solana program slice lives in `programs/tamtry-solana` (swap, holder books, and Token-2022 metadata on the mint) and `programs/tamtry-hook` (the coins' transfer hook). Nothing is deployed to mainnet. This specification has not been independently audited.
 
 This document fixes how the program works. If it conflicts with a later design decision recorded below, the later decision wins.
 
@@ -8,7 +8,7 @@ This document fixes how the program works. If it conflicts with a later design d
 
 Design decisions of 2026-11-13. The four items below override any older sentence in this document that conflicts with them.
 
-* The Token-2022 transfer hook and metadata on the mint are installed in `create_coin`. The hook program is this Tamtry program. The hook authority, metadata-pointer authority, metadata update authority, mint authority, and freeze authority do not exist after that transaction.
+* The Token-2022 transfer hook and metadata on the mint are installed in `create_coin`. The hook program is the separate `tamtry-hook` program (`HOOK_PROGRAM_ID`; changed 2026-12-08, it used to be the Tamtry program itself, which made every swap a re-entrant CPI). The hook authority, metadata-pointer authority, metadata update authority, mint authority, and freeze authority do not exist after that transaction.
 * The remainder of the integer split of the fee goes to the buyback-and-burn share, not to the launchpad. The launchpad, dev, and holder shares never exceed 40% of the fee, at any amount. The four shares always sum exactly to the fee that was taken.
 * The program does not accept gas lamports and does not wrap SOL. Wrapping to WSOL, when used, is a separate earlier transaction by the creator. See the decision of 2026-11-16.
 * The operator key, which signs the cross-chain cooldown message and the proof of a ground `tagc` mint keypair, must be a multisig or a hardware wallet. It is kept separate from any server host.
@@ -16,7 +16,7 @@ Design decisions of 2026-11-13. The four items below override any older sentence
 Design decisions for the swap slice, 2026-11-13:
 
 * The holder fee from a swap that triggers a checkpoint is distributed after the trader's checkpoint. A buyer uses the weight after the transaction. A seller has already been reduced before the fee is distributed.
-* The transfer hook settles both the sender and the receiver on a transfer. A balance increase resets the clock to 1×. A balance decrease does not change the clock. The receiver does not inherit the sender's clock. `swap` and `claim_holder` read the holder record, not the stale balance of one associated token account.
+* The transfer hook settles both the sender and the receiver on a transfer. A balance increase moves the hold start to the balance-weighted average (changed 2026-12-08; it used to reset to 1×). A balance decrease does not change the clock. The receiver does not inherit the sender's clock. Since 2026-12-08 the record tracks the owner's associated coin account only, and `swap`, `claim_holder`, the hook, and `sync_holder` reconcile it with that account first (see "Holders").
 * The holder index scale is 10^18. Index dust stays in the holder pot and does not move to another share. Claims round down and the pot never goes negative.
 * One crank spends min(max_in, vault balance) in one go, or reverts. A `max_in` of 0 is rejected. A pair token with a transfer fee fails the vault check.
 
@@ -177,12 +177,27 @@ The weight used is the weight at the last checkpoint, not a weight that grows si
 The hold clock:
 
 * Starts when a balance goes from zero to non-zero.
-* Adding to the balance resets the clock to zero, after the entitlement already accrued is settled first. Dust must not be able to wait 30 days, then buy a large amount and immediately receive 2×.
+* Adding to the balance first settles the entitlement already accrued, then moves the hold start to the balance-weighted average of the old start and now. Incoming coins bring zero hold time: `held_after = ceil(old_balance × held_before / new_balance)`, which is never more than `held_before`. The weight is then taken from `held_after`.
+  * Dust barely moves the clock. A transfer of 1 atom (or 1 wei) to a holder of `B` atoms shortens their hold time by about `held / B`, which rounds to zero for any realistic balance, so third parties cannot grief a long-term holder back to 1×.
+  * Aged dust cannot lift a large buy to 2×. Dust held for 30 days and then topped up 1000× ends up with about 1/1000 of the hold time, close to 1×.
+  * The round-up favors the holder by at most one second per increase. It never exceeds the hold time the old coins already had.
 * Reducing the balance does not reset the clock. The part that was sold is settled at the current checkpoint weight.
-* A token transfer settles the sender's entitlement, then the receiver's clock starts from zero. The hold time does not move with the wallet.
+* A token transfer settles the sender's entitlement. The sender's clock is unchanged. The receiver's clock is averaged as above; the sender's hold time does not move with the coins.
 * A zero balance clears the position.
 
-On Solana, this transfer rule is installed through the Token-2022 transfer hook on the coin the program creates. The hook program is this Tamtry program. The hook authority, metadata authority, mint authority, and freeze authority do not exist after `create_coin`. On Robinhood Chain, the same rules are in the coin contract itself. A plain transfer that bypasses these rules must fail.
+On Solana, a holder record tracks exactly one token account: the owner's associated Token-2022 account for the coin. Coins in any other token account earn no holder share. A transfer between an owner's associated account and another account of the same owner changes only the associated side. A direct Token-2022 burn does not run the transfer hook, so the record can show more coins than the account holds. Every `swap`, `claim_holder`, and hook transfer first reconciles the record with the account balance, and anyone may call `sync_holder(owner)` to do it at any time. When a record is reconciled downward, the burned coins earn nothing since the last checkpoint (the burn time is unknown); that share is returned to the holder pot as unallocated quote and paid to the remaining holders with the next fee. The EVM coin has no holder-callable burn, so this case does not arise there.
+
+On Solana, this transfer rule is installed through the Token-2022 transfer hook on the coin the program creates. The hook program is the separate `tamtry-hook` program. The hook authority, metadata authority, mint authority, and freeze authority do not exist after `create_coin`.
+
+### Solana transfer hook (2026-12-08)
+
+The holder books (holder records and the pool's holder fields) stay in `tamtry-solana`. `tamtry-hook` owns no books. The two programs meet at one instruction:
+
+* A wallet transfer runs Token-2022 -> `tamtry-hook` `Execute` -> `tamtry-solana::hook_transfer`. The hook signs that call with its PDA `["hook-authority"]`. `hook_transfer` refuses any other signer.
+* A `swap` runs `tamtry-solana` -> Token-2022 -> `tamtry-hook`. The swap has already written the books and marked the pool busy, so the hook returns without calling back. Nothing re-enters `tamtry-solana`.
+* `Execute` proceeds only when Token-2022 has set the `transferring` flag on both token accounts, the mint names `tamtry-hook` as its hook, the validation account is the hook's PDA for the mint, and the pool is the Tamtry pool PDA for the mint. `hook_transfer` re-checks the token accounts, the flags, the mint's hook, and every PDA itself.
+* `create_coin` has `tamtry-hook` write the mint's extra-account-metas list (`["extra-account-metas", mint]` under the hook program) through a CPI signed by the Tamtry config PDA. The hook refuses any other caller. The list is fixed and has six entries after the four standard accounts and the list itself: the Tamtry program id; the source owner's holder PDA and the destination owner's holder PDA (`["holder", mint, owner]` under Tamtry, owner read from bytes 32..64 of each token account; writable); the pool PDA (`["pool", mint]` under Tamtry; writable); the hook's `hook-authority` PDA; and the system program.
+* `swap` passes the list, the hook program, the hook PDA, and the Tamtry program id so Token-2022 can resolve the list. On Robinhood Chain, the same rules are in the coin contract itself. A plain transfer that bypasses these rules must fail.
 
 A claim pulls the pair asset to the caller's wallet, for the caller's entitlement only.
 
@@ -193,6 +208,8 @@ A claim pulls the pair asset to the caller's wallet, for the caller's entitlemen
 The crank can be called by anyone. The crank buys the coin in the same pool, then burns that coin. The supply decreases. The crank does not take the 3% fee, so the buyback vault does not refill itself.
 
 The caller sets the maximum amount of pair asset to spend and the minimum amount of coin that must be bought. If the price is worse than that limit, the transaction reverts. One crank may not spend more than the balance of that coin's vault.
+
+One crank also spends at most 1% of the pool's pair-asset reserve, and a pool can be cranked at most once every 600 seconds. A crank is a predictable buy that anyone can trigger. Without these limits, one transaction could buy, crank the whole vault with no minimum, and sell, keeping most of the vault. A 1% crank moves the spot price by about 2%, which is less than the 3% + 3% fee of a round trip, so that sandwich loses money. The interval stops capped cranks from being chained inside one transaction or one block. Spreading the attack over several intervals means holding an open position for at least 10 minutes per step. This is a mitigation, not a proof: a patient trader can still position ahead of expected cranks, as with any public buyback.
 
 ## Vaults
 
@@ -206,14 +223,21 @@ The program only exposes these instructions.
 
 | Instruction | Who | Result |
 |---|---|---|
-| `init` | multisig | Once. Stores the fee multisig, the authorization key, and an empty whitelist. |
-| `set_quote` | multisig | Adds or disables a pair asset, plus its minimum deposit. Existing pools are unchanged. |
-| `create_coin` | creator and `tagc` keypair | Checks the authorization, the 60-minute gap, and the whitelist. Creates the mint and the pool. Name, ticker, and URI go into the pool account. The deposit of the existing pair token is drawn from the creator's account. The mint, freeze, hook, and metadata authorities are revoked. The Token-2022 transfer hook and metadata are installed on the mint. |
+| `init` | multisig, co-signed by the program upgrade authority | Once. Stores the fee multisig, the authorization key, and an empty whitelist. The upgrade-authority check stops a third party from calling `init` first after deploy. |
+| `set_quote` | multisig | Adds or disables a pair asset, plus its minimum deposit. Existing pools are unchanged. A Token-2022 pair asset is refused unless its only extensions are metadata (no transfer fee, hook, permanent delegate, default-frozen state, and so on). |
+| `revoke_operator` | multisig | Emergency stop. Sets the operator to the zero key and clears any pending proposal. `create_coin` then fails with `NoOperator`. |
+| `rotate_operator` | multisig | Revokes the current operator in the same instruction and proposes a new one on a 48-hour clock. The candidate cannot be the zero key, the multisig, or the current operator. |
+| `apply_operator` | anyone | After the 48 hours, installs the pending operator. |
+| `create_coin` | creator and `tagc` keypair | Checks the authorization, the 60-minute gap, and the whitelist. Creates the mint and the pool. Name, ticker, and URI go into the pool account. The deposit of the existing pair token is drawn from the creator's account, and the pool vault must then hold exactly the deposit. Fails with `NoOperator` while the operator is revoked. The mint, freeze, hook, and metadata authorities are revoked. The Token-2022 transfer hook and metadata are installed on the mint. |
 | `swap` | anyone | Buy or sell. Takes 3% and splits it. |
 | `claim_holder` | holder | Withdraws the holder's entitlement. |
 | `claim_creator` | that coin's creator | Withdraws the 20% dev share. |
-| `crank_buyback` | anyone | Buys then burns, with no fee. |
+| `crank_buyback` | anyone | Buys then burns, with no fee. At most 1% of the pair reserve per crank, and one crank per 600 seconds. |
 | `withdraw_protocol` | multisig | Withdraws the 20% launchpad share. |
+| `sync_holder` | anyone | Reconciles one holder record with the owner's associated coin account (a closed account counts as zero). Removes the weight of coins burned outside the hook. |
+| `hook_transfer` | the `tamtry-hook` program only (its `hook-authority` PDA signs) | Checkpoints the sender and the receiver for one Token-2022 transfer. Refused unless both token accounts are mid-transfer. |
+
+The hook program `tamtry-hook` exposes `initialize_extra_account_metas` (only with the Tamtry config PDA as signer, so only from `create_coin`) and the Token-2022 `Execute` interface. It has no other instruction and no admin.
 
 There is no instruction to withdraw liquidity, mint more, change the creator, change the percentages, or create a coin on another chain.
 
@@ -278,7 +302,9 @@ These tests must pass first, on both chains.
 * Buy and sell take 3% of the pair asset, and 97% follows the pool rule.
 * The four fee shares sum exactly to the fee taken. The rounding remainder is in the buyback share. The launchpad, dev, and holder shares are not above 40% of the fee.
 * A holder claim does not make the pot negative, including at 2× weight.
-* Adding to a balance resets the hold clock. Moving tokens does not move the hold clock.
+* Adding to a balance moves the hold start to the balance-weighted average, so dust barely moves it and aged dust plus a large buy stays near 1×. Moving tokens does not move the sender's hold clock to the receiver.
+* A direct burn is reconciled: the record follows the coin account and the burned coins stop carrying weight.
+* On Solana, buys and sells run end to end through Token-2022 and the transfer hook, and a direct or spoofed call to the hook or to `hook_transfer` changes nothing.
 * The crank burns coins, reduces the supply, and takes no fee.
 * Withdrawing liquidity and minting more both fail.
 * The mint authority, freeze authority, hook authority, and metadata authority no longer exist after `create_coin`.

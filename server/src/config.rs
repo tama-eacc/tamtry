@@ -312,6 +312,11 @@ pub fn load_settings(path: &Path, env: &EnvOverlay) -> Result<Loaded, AuthError>
     // `notes` is documentation. It must not survive into the running config.
     let _notes = file.notes;
     let signer_url = env.signer_url.clone().unwrap_or(file.signer_url);
+    // Refuse at startup a signer URL that would send the bearer off this host.
+    if !crate::signer::signer_url_allowed(&signer_url) {
+        return Err(AuthError::Unavailable);
+    }
+    let signer_url = signer_url.trim().to_string();
     let operator_text = env.operator_pubkey.clone().unwrap_or(file.operator_pubkey);
     let bind_text = env.bind.clone().unwrap_or(file.bind);
     let store_text = env.store_path.clone().unwrap_or(file.store_path);
@@ -471,7 +476,7 @@ fn load_evm(
             return Err(AuthError::Unavailable);
         };
         let signer_url = signer_url.trim().to_string();
-        if HttpUrl::parse(&signer_url).is_none() || item.quotes_empty {
+        if HttpUrl::parse_loopback(&signer_url).is_none() || item.quotes_empty {
             return Err(AuthError::Unavailable);
         }
         let bearer_raw = match item.bearer {

@@ -2389,6 +2389,43 @@ fn robinhood_config_stays_off_until_the_signer_is_complete() {
     assert_eq!(remote.chain_id, 4663);
     assert_eq!(remote.operator, [0x11; 20]);
     assert_eq!(remote.signer_url, "http://127.0.0.1:9/evm");
+    // L2: a signer URL that would send the bearer off this host is refused
+    // at startup, for EVM and for Solana (file value or env override).
+    for bad in [
+        "http://10.0.0.5:9/evm",
+        "http://signer.example.invalid:9/evm",
+        "https://signer.example.invalid/evm",
+    ] {
+        write("0x1111111111111111111111111111111111111111", bad);
+        assert!(load_settings(&path, &env).is_err(), "{bad}");
+    }
+    write(
+        "0x1111111111111111111111111111111111111111",
+        "http://127.0.0.1:9/evm",
+    );
+    for (url, ok) in [
+        ("http://10.0.0.5:9/sign", false),
+        ("https://signer.example.invalid/sign", false),
+        ("http://signer.example.invalid:9/sign", false),
+        ("http://localhost:9/sign", true),
+        ("http://[::1]:9/sign", true),
+    ] {
+        let overridden = EnvOverlay {
+            signer_url: Some(url.to_string()),
+            signer_bearer: Some("bearer-token-value".into()),
+            operator_pubkey: None,
+            watcher_token: None,
+            bind: None,
+            store_path: None,
+            issued_nonce_path: None,
+            robinhood_operator: None,
+            evm_operator: None,
+            robinhood_signer_url: None,
+            robinhood_signer_bearer: None,
+            evm: BTreeMap::new(),
+        };
+        assert_eq!(load_settings(&path, &overridden).is_ok(), ok, "{url}");
+    }
     assert_eq!(
         loaded.service.issued_nonce_path,
         dir.join("issued-nonces.bin")

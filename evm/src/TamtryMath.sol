@@ -26,6 +26,14 @@ library TamtryMath {
     uint256 internal constant WEIGHT_TWO_BPS = 20_000;
     uint256 internal constant INDEX_PRECISION = 1e18;
     uint256 internal constant COIN_SUFFIX = 0x7a6c;
+    /// One buyback crank spends at most 1% of the quote reserve. A 1% buy moves
+    /// the spot price by about 2%, which is below the ~6% round-trip trade fee,
+    /// so sandwiching a crank (buy, crank, sell) loses money.
+    uint256 internal constant MAX_CRANK_BPS = 100;
+    /// Minimum time between two buyback cranks on one coin. Chaining several
+    /// capped cranks then needs the attacker to hold an open position for at
+    /// least this long per step, exposed to ordinary trading.
+    uint256 internal constant CRANK_INTERVAL_SECS = 600;
 
     struct BuyQuote {
         uint256 fee;
@@ -128,6 +136,11 @@ library TamtryMath {
         return uint160(coin) & 0xffff == COIN_SUFFIX;
     }
 
+    /// Largest buyback spend allowed against `quoteReserve` in one crank.
+    function crankCap(uint256 quoteReserve) internal pure returns (uint256) {
+        return Math.mulDiv(quoteReserve, MAX_CRANK_BPS, BPS_DENOMINATOR);
+    }
+
     function quoteFee(uint256 amount) internal pure returns (uint256) {
         return Math.mulDiv(amount, FEE_BPS, BPS_DENOMINATOR);
     }
@@ -156,6 +169,22 @@ library TamtryMath {
     function elapsed(uint256 since, uint256 nowTs) internal pure returns (uint256) {
         if (since == 0 || nowTs <= since) return 0;
         return nowTs - since;
+    }
+
+    /// Hold start after a balance increase: the balance-weighted average of
+    /// the old start and `nowTs`. Elapsed time scales by old/new balance and
+    /// never exceeds the old elapsed time. It rounds up, so a stream of 1-wei
+    /// transfers cannot shave a second off the clock each time.
+    function clockAfterIncrease(uint256 oldBalance, uint256 oldElapsed, uint256 newBalance, uint64 nowTs)
+        internal
+        pure
+        returns (uint64 since, uint256 heldFor)
+    {
+        if (newBalance == 0 || oldBalance == 0 || oldElapsed == 0) return (nowTs, 0);
+        uint256 kept = oldBalance < newBalance ? oldBalance : newBalance;
+        heldFor = Math.mulDiv(kept, oldElapsed, newBalance, Math.Rounding.Ceil);
+        if (heldFor >= nowTs) return (nowTs, 0);
+        since = nowTs - uint64(heldFor);
     }
 
     function mul512(uint256 a, uint256 b) internal pure returns (uint256 lo, uint256 hi) {

@@ -220,8 +220,20 @@ export function wrapWsol(payer: PublicKey, lamports: bigint): TransactionInstruc
   ];
 }
 
+/** The separate hook program's validation account for `mint`. */
+export function extraMetasAddress(hookProgramId: PublicKey, mint: PublicKey): PublicKey {
+  return findPda(hookProgramId, [ascii("extra-account-metas"), mint.toBuffer()]);
+}
+
+/** The hook program's signer PDA. It is listed in every transfer's extra accounts. */
+export function hookAuthorityAddress(hookProgramId: PublicKey): PublicKey {
+  return findPda(hookProgramId, [ascii("hook-authority")]);
+}
+
 export type CreateCoinArgs = {
   programId: PublicKey;
+  /** The separate Token-2022 transfer-hook program the mint names. */
+  hookProgramId: PublicKey;
   creator: PublicKey;
   mint: PublicKey;
   quoteMint: PublicKey;
@@ -242,7 +254,8 @@ export function createCoinInstruction(args: CreateCoinArgs): TransactionInstruct
   const tickerSeed = ascii(args.ticker);
   const config = findPda(program, [ascii("config")]);
   const quoteEntry = findPda(program, [ascii("quote"), args.quoteMint.toBuffer()]);
-  const extra = findPda(program, [ascii("extra-account-metas"), mint.toBuffer()]);
+  if (args.hookProgramId.equals(program)) throw new Error("hook program");
+  const extra = extraMetasAddress(args.hookProgramId, mint);
   const pool = findPda(program, [ascii("pool"), mint.toBuffer()]);
   const coinVault = associatedTokenAddress(pool, mint, TOKEN_2022);
   const quoteVault = associatedTokenAddress(pool, args.quoteMint, args.quoteTokenProgram);
@@ -267,7 +280,7 @@ export function createCoinInstruction(args: CreateCoinArgs): TransactionInstruct
       { pubkey: config, isSigner: false, isWritable: false },
       { pubkey: quoteEntry, isSigner: false, isWritable: false },
       { pubkey: args.quoteMint, isSigner: false, isWritable: false },
-      { pubkey: program, isSigner: false, isWritable: false },
+      { pubkey: args.hookProgramId, isSigner: false, isWritable: false },
       { pubkey: mint, isSigner: true, isWritable: true },
       { pubkey: extra, isSigner: false, isWritable: true },
       { pubkey: pool, isSigner: false, isWritable: true },
@@ -305,6 +318,7 @@ export function openHolderInstruction(programId: PublicKey, payer: PublicKey, mi
 
 export function swapInstruction(args: {
   programId: PublicKey;
+  hookProgramId: PublicKey;
   user: PublicKey;
   mint: PublicKey;
   quoteMint: PublicKey;
@@ -320,7 +334,8 @@ export function swapInstruction(args: {
   const userQuote = associatedTokenAddress(args.user, args.quoteMint, args.quoteTokenProgram);
   const holder = findPda(args.programId, [ascii("holder"), args.mint.toBuffer(), args.user.toBuffer()]);
   const vaultHolder = findPda(args.programId, [ascii("holder"), args.mint.toBuffer(), pool.toBuffer()]);
-  const extra = findPda(args.programId, [ascii("extra-account-metas"), args.mint.toBuffer()]);
+  if (args.hookProgramId.equals(args.programId)) throw new Error("hook program");
+  const extra = extraMetasAddress(args.hookProgramId, args.mint);
   const side = args.side === "buy" ? 0 : 1;
   const data = concatBytes([
     anchorDiscriminator("swap"),
@@ -342,6 +357,8 @@ export function swapInstruction(args: {
       { pubkey: holder, isSigner: false, isWritable: true },
       { pubkey: vaultHolder, isSigner: false, isWritable: true },
       { pubkey: extra, isSigner: false, isWritable: false },
+      { pubkey: args.hookProgramId, isSigner: false, isWritable: false },
+      { pubkey: hookAuthorityAddress(args.hookProgramId), isSigner: false, isWritable: false },
       { pubkey: args.programId, isSigner: false, isWritable: false },
       { pubkey: TOKEN_2022, isSigner: false, isWritable: false },
       { pubkey: args.quoteTokenProgram, isSigner: false, isWritable: false },

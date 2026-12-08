@@ -31,6 +31,7 @@ jobs:
           export RUSTFLAGS="-D warnings"
           cargo test --locked -p tamtry-message
           cargo test --locked -p tamtry-solana --no-default-features --features solana-localnet
+          cargo test --locked -p tamtry-hook --no-default-features --features solana-localnet
           cargo test --locked -p tamtry-launch-auth
 
       - name: Clippy
@@ -38,6 +39,7 @@ jobs:
           set -euo pipefail
           cargo clippy --locked -p tamtry-message -- -D warnings
           cargo clippy --locked -p tamtry-solana --no-default-features --features solana-localnet -- -D warnings
+          cargo clippy --locked -p tamtry-hook --no-default-features --features solana-localnet -- -D warnings
           cargo clippy --locked -p tamtry-launch-auth -- -D warnings
 
   cluster:
@@ -59,13 +61,22 @@ jobs:
           set -euo pipefail
           for cluster in solana-mainnet solana-devnet solana-localnet; do
             cargo check --locked -p tamtry-solana --no-default-features --features "$cluster"
+            cargo check --locked -p tamtry-hook --no-default-features --features "$cluster"
           done
           if cargo check --locked -p tamtry-solana --no-default-features; then
             echo "a build with no cluster feature must fail" >&2
             exit 1
           fi
+          if cargo check --locked -p tamtry-hook --no-default-features; then
+            echo "a hook build with no cluster feature must fail" >&2
+            exit 1
+          fi
           if cargo check --locked -p tamtry-solana --no-default-features --features solana-mainnet,solana-devnet; then
             echo "a build with two cluster features must fail" >&2
+            exit 1
+          fi
+          if cargo check --locked -p tamtry-hook --no-default-features --features solana-mainnet,solana-devnet; then
+            echo "a hook build with two cluster features must fail" >&2
             exit 1
           fi
 
@@ -97,10 +108,12 @@ jobs:
           echo "$version" | grep -F "4.3.2"
           echo "$version" | grep -F "a2033000"
 
-      - name: Build the localnet program and the CPI probe
+      - name: Build the localnet programs and the CPI probe
         run: |
           set -euo pipefail
+          # Each program on its own: the hook links tamtry-solana with no-entrypoint.
           cargo-build-sbf --manifest-path programs/tamtry-solana/Cargo.toml --no-default-features --features solana-localnet
+          cargo-build-sbf --manifest-path programs/tamtry-hook/Cargo.toml --no-default-features --features solana-localnet
           cargo-build-sbf --manifest-path tests/create-coin/cpi-probe/Cargo.toml --sbf-out-dir target/fixtures
           find target -name '*keypair*.json' -delete
           scripts/check-solana-artifact.sh target/deploy/tamtry_solana.so localnet
@@ -118,5 +131,7 @@ jobs:
           9ba8d4dfec9ca6ba8480f7f4edcc1a90184271db44e238ea0f09bba47ad2d8a9  target/fixtures/spl_associated_token_account.so
           EOF
 
-      - name: LiteSVM create_coin
+      # create_coin, end-to-end swaps through Token-2022 and the hook, wallet
+      # transfers, burns, claims, the buyback crank, and spoofed hook calls.
+      - name: LiteSVM create_coin, swaps, and the transfer hook
         run: cargo test --locked --manifest-path tests/create-coin/Cargo.toml

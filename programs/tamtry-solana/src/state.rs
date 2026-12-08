@@ -4,8 +4,13 @@ use anchor_lang::prelude::*;
 #[derive(InitSpace)]
 pub struct Config {
     pub multisig: Pubkey,
+    /// `Pubkey::default()` while revoked. `create_coin` then refuses every launch.
     pub operator: Pubkey,
     pub bump: u8,
+    /// Proposed replacement operator. `Pubkey::default()` when there is none.
+    pub pending_operator: Pubkey,
+    /// Unix time from which `apply_operator` may install `pending_operator`.
+    pub pending_operator_at: i64,
 }
 
 #[account]
@@ -62,6 +67,9 @@ pub struct Pool {
     /// 1 while a token CPI is in progress. Serialized before the CPI.
     pub busy: u8,
     pub bump: u8,
+    /// Unix time of the last buyback crank. Zero before the first crank.
+    /// Appended last so readers of the older prefix still decode.
+    pub last_crank_at: i64,
 }
 
 #[account]
@@ -69,12 +77,14 @@ pub struct Pool {
 pub struct Holder {
     pub owner: Pubkey,
     pub mint: Pubkey,
-    /// Coins this owner holds. The transfer hook updates this on every move.
-    /// `swap` and `claim_holder` read it and do not reread one token account.
+    /// Coins in this owner's associated coin account. The transfer hook
+    /// updates this on every move. `swap`, `claim_holder`, the hook, and
+    /// `sync_holder` first reconcile it with that account, so a direct burn
+    /// (which skips the hook) does not leave stale weight.
     pub balance: u64,
     /// Weight in bps from the last checkpoint. 10_000 is 1x, 20_000 is 2x.
     pub weight_bps: u64,
-    /// Unix time the hold clock started. Zero when the position is empty.
+    /// Balance-weighted start of the hold clock. Zero when the position is empty.
     pub hold_since: i64,
     pub index_paid: u128,
     /// Settled quote atoms waiting for `claim_holder`.

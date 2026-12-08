@@ -33,6 +33,8 @@ export type PublicConfig = {
   operatorPubkeyHex: string | null;
   solanaRpc: string | null;
   solanaProgram: string | null;
+  /** The separate Token-2022 transfer-hook program every Tamtry mint names. */
+  solanaHookProgram: string | null;
   solanaCluster: "mainnet" | "devnet" | "localnet" | null;
   solanaLookupTable: string | null;
   solanaQuotes: QuoteAsset[];
@@ -205,6 +207,13 @@ function readEvm(env: Record<string, string | undefined>): Record<EvmChainId, Ev
   return out;
 }
 
+/** Null when unset, malformed, or equal to the Tamtry program id. */
+function hookProgramOf(env: Record<string, string | undefined>): string | null {
+  const hook = parseAddress("solana", env.NEXT_PUBLIC_TAMTRY_SOLANA_HOOK_PROGRAM_ID ?? "")?.canonical ?? null;
+  const program = parseAddress("solana", env.NEXT_PUBLIC_TAMTRY_SOLANA_PROGRAM_ID ?? "")?.canonical ?? null;
+  return hook && hook !== program ? hook : null;
+}
+
 export function readConfig(env: Record<string, string | undefined>): PublicConfig {
   const domain = env.NEXT_PUBLIC_TAMTRY_AUTH_DOMAIN?.trim() ?? "";
   const uri = env.NEXT_PUBLIC_TAMTRY_AUTH_URI?.trim() ?? "";
@@ -216,6 +225,7 @@ export function readConfig(env: Record<string, string | undefined>): PublicConfi
     operatorPubkeyHex: hex32(env.NEXT_PUBLIC_TAMTRY_OPERATOR_PUBKEY),
     solanaRpc: endpointOf(env, "NEXT_PUBLIC_TAMTRY_SOLANA_RPC_URL"),
     solanaProgram: parseAddress("solana", env.NEXT_PUBLIC_TAMTRY_SOLANA_PROGRAM_ID ?? "")?.canonical ?? null,
+    solanaHookProgram: hookProgramOf(env),
     solanaCluster: env.NEXT_PUBLIC_SOLANA_CLUSTER === "mainnet" || env.NEXT_PUBLIC_SOLANA_CLUSTER === "devnet" || env.NEXT_PUBLIC_SOLANA_CLUSTER === "localnet"
       ? env.NEXT_PUBLIC_SOLANA_CLUSTER
       : null,
@@ -229,7 +239,7 @@ export function readConfig(env: Record<string, string | undefined>): PublicConfi
 
 export function chainReady(config: PublicConfig, chain: ChainId): boolean {
   if (chain === "solana") {
-    return Boolean(config.solanaProgram && config.solanaCluster && config.solanaRpc && config.authUrl && config.operatorPubkeyHex && config.solanaQuotes.length);
+    return Boolean(config.solanaProgram && config.solanaHookProgram && config.solanaCluster && config.solanaRpc && config.authUrl && config.operatorPubkeyHex && config.solanaQuotes.length);
   }
   const row = config.evm[chain];
   return Boolean(row.factory && row.feeMultisig && row.rpc && config.authUrl && row.operator && row.quotes.length);
@@ -251,6 +261,7 @@ const PUBLIC_KEYS = [
   "NEXT_PUBLIC_TAMTRY_OPERATOR_PUBKEY",
   "NEXT_PUBLIC_TAMTRY_SOLANA_RPC_URL",
   "NEXT_PUBLIC_TAMTRY_SOLANA_PROGRAM_ID",
+  "NEXT_PUBLIC_TAMTRY_SOLANA_HOOK_PROGRAM_ID",
   "NEXT_PUBLIC_SOLANA_CLUSTER",
   "NEXT_PUBLIC_SOLANA_ADDRESS_LOOKUP_TABLE",
   "NEXT_PUBLIC_TAMTRY_SOLANA_QUOTES",

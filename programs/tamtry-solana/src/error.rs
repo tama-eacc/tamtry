@@ -50,4 +50,16 @@ pub enum LaunchError {
     HolderRent,
     #[msg("This owner is not a holder")]
     NotAHolder,
+    #[msg("The buyback crank ran less than 600 seconds ago")]
+    CrankTooSoon,
+    #[msg("Signer is not the program upgrade authority")]
+    NotUpgradeAuthority,
+    #[msg("The launch operator is revoked")]
+    NoOperator,
+    #[msg("Operator candidate is zero, the multisig, or the current operator")]
+    BadOperator,
+    #[msg("There is no pending operator")]
+    NoOperatorProposal,
+    #[msg("The pending operator is still inside its 48-hour delay")]
+    OperatorTimelock,
 }

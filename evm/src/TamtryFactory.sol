@@ -6,7 +6,7 @@ import {Ownable2Step} from "@openzeppelin/contracts/access/Ownable2Step.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import {EIP712} from "@openzeppelin/contracts/utils/cryptography/EIP712.sol";
-import {SignatureChecker} from "@openzeppelin/contracts/utils/cryptography/SignatureChecker.sol";
+import {ECDSA} from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
 import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 import {IWETH} from "./IWETH.sol";
 import {TamtryCoin} from "./TamtryCoin.sol";
@@ -54,7 +54,8 @@ import {
 /// live. `revokeOperator` is the emergency stop when no replacement is chosen yet.
 /// Authorizations must satisfy `block.timestamp < expiry` and
 /// `expiry <= block.timestamp + MAX_AUTH_TTL` (900 seconds).
-/// The operator is an EOA. Contract code is rejected. EIP-1271 is not accepted.
+/// The operator is an EOA. Contract code is rejected at install, and
+/// `createCoin` verifies with plain ECDSA, so EIP-1271 is never consulted.
 /// EIP-712 name and version stay "Tamtry Launchpad" / "1". The domain
 /// `chainId` is OpenZeppelin's `block.chainid`. `verifyingContract` is
 /// `address(this)`.
@@ -293,16 +294,18 @@ contract TamtryFactory is EIP712, Ownable2Step, ReentrancyGuard {
         address predicted = predictCoin(launch, msg.sender);
         if (predicted == launch.pairAsset) revert QuoteNotAllowed();
         if (!TamtryMath.hasCoinSuffix(predicted)) revert BadSuffix();
-        // `ecrecover` returns `address(0)` on failure. OpenZeppelin's checker
-        // treats that recovery as an error today, but a later edit that compared
-        // the recovered address to `operator` would accept every failed recovery
-        // while the operator is revoked. Revert here, before `SignatureChecker`.
-        // The installed operator is an EOA: contract code is rejected before
-        // apply, so this call does not treat EIP-1271 as a valid operator.
+        // `ecrecover` returns `address(0)` on failure. Revert while the operator
+        // is revoked so a failed recovery can never equal `operator`.
         if (operator == address(0)) revert NoOperator();
-        if (!SignatureChecker.isValidSignatureNowCalldata(
-                operator, hashLaunch(launch, msg.sender, predicted), signature
-            )) {
+        // Plain ECDSA only. OpenZeppelin's `SignatureChecker` switches to
+        // EIP-1271 as soon as `operator` has code, and an EOA can gain code
+        // after `applyOperator` (EIP-7702 delegation, or a CREATE2 address
+        // deployed inside the apply transaction). Then the delegated contract,
+        // not the operator key, would decide which launches are valid.
+        // `tryRecoverCalldata` rejects high-s and malformed signatures.
+        (address recovered, ECDSA.RecoverError recoverError,) =
+            ECDSA.tryRecoverCalldata(hashLaunch(launch, msg.sender, predicted), signature);
+        if (recoverError != ECDSA.RecoverError.NoError || recovered != operator) {
             revert BadAuthorization();
         }
         if (usedNonce[launch.nonce]) revert NonceUsed();

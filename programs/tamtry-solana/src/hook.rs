@@ -1,9 +1,12 @@
-//! Transfer hook for a Tamtry coin.
+//! Holder bookkeeping for coin transfers.
 //!
-//! The token program calls `process` during a transfer. This module checkpoints
-//! holder books and can fund a holder account's rent. It does not call back
-//! into swap, and it does not move the coin. `open_holder` uses the same holder
-//! seeds and the same prefunded allocation. The hook does not call it.
+//! Token-2022 calls the separate hook program (`programs/tamtry-hook`) while a
+//! coin moves. That program forwards the transfer here through
+//! `hook_transfer`, signed by its `hook-authority` PDA. `process` checkpoints
+//! holder books and can finish a prefunded holder account. It does not move
+//! the coin. `open_holder` uses the same holder seeds and the same prefunded
+//! allocation. Tamtry is no longer its own hook, so `swap` no longer re-enters
+//! itself through Token-2022.
 
 use anchor_lang::prelude::*;
 use anchor_lang::system_program::{self, allocate, assign, create_account, transfer};
@@ -14,78 +17,19 @@ use anchor_spl::token_2022::spl_token_2022::extension::{BaseStateWithExtensions,
 use anchor_spl::token_2022::spl_token_2022::pod::{PodAccount, PodMint};
 use anchor_spl::token_interface::spl_pod::optional_keys::OptionalNonZeroPubkey;
 use anchor_spl::token_interface::spl_token_metadata_interface::state::TokenMetadata;
-use spl_tlv_account_resolution::account::ExtraAccountMeta;
-use spl_tlv_account_resolution::seeds::Seed;
-use spl_tlv_account_resolution::state::ExtraAccountMetaList;
-use spl_transfer_hook_interface::get_extra_account_metas_address;
-use spl_transfer_hook_interface::instruction::{ExecuteInstruction, TransferHookInstruction};
 
-use crate::books::{apply_holder_transfer, HolderBooks, PoolBooks};
+use crate::books::{apply_hook_transfer, HolderBooks, PoolBooks, TransferSide};
 use crate::error::LaunchError;
 use crate::rules::WEIGHT_ONE_BPS;
 use crate::state::{Holder, Pool};
-
-const MIN_ACCOUNTS: usize = 9;
-const TOKEN_OWNER_OFFSET: u8 = 32;
-const TOKEN_OWNER_LEN: u8 = 32;
+use crate::HOOK_PROGRAM_ID;
 
 /// Same seed `spl-transfer-hook-interface` uses for the validation account.
+/// The account lives under `HOOK_PROGRAM_ID`.
 pub const EXTRA_METAS_SEED: &[u8] = b"extra-account-metas";
-
-pub fn extra_metas_space() -> usize {
-    ExtraAccountMetaList::size_of(4).expect("four extra metas fit")
-}
 
 pub fn holder_space() -> usize {
     8 + Holder::INIT_SPACE
-}
-
-pub fn extra_account_metas() -> Vec<ExtraAccountMeta> {
-    vec![
-        holder_meta(0),
-        holder_meta(2),
-        pool_meta(),
-        ExtraAccountMeta::new_with_pubkey(&system_program::ID, false, false)
-            .expect("system program meta"),
-    ]
-}
-
-fn holder_meta(account_index: u8) -> ExtraAccountMeta {
-    ExtraAccountMeta::new_with_seeds(
-        &[
-            Seed::Literal {
-                bytes: b"holder".to_vec(),
-            },
-            Seed::AccountKey { index: 1 },
-            Seed::AccountData {
-                account_index,
-                data_index: TOKEN_OWNER_OFFSET,
-                length: TOKEN_OWNER_LEN,
-            },
-        ],
-        false,
-        true,
-    )
-    .expect("holder seeds fit in 32 bytes")
-}
-
-fn pool_meta() -> ExtraAccountMeta {
-    ExtraAccountMeta::new_with_seeds(
-        &[
-            Seed::Literal {
-                bytes: b"pool".to_vec(),
-            },
-            Seed::AccountKey { index: 1 },
-        ],
-        false,
-        true,
-    )
-    .expect("pool seeds fit in 32 bytes")
-}
-
-pub fn write_extra_metas(data: &mut [u8]) -> Result<()> {
-    ExtraAccountMetaList::init::<ExecuteInstruction>(data, &extra_account_metas())
-        .map_err(|_| error!(LaunchError::BadHookAccounts))
 }
 
 /// `false` means the outer swap already checkpointed and this call must not write.
@@ -178,8 +122,8 @@ pub fn holder_slot(
 
 /// Neutral record: no coins, no pending quote, checkpoint at the pool's current
 /// index, weight 1×. `hold_since` stays 0 because the position is empty. Elapsed
-/// time from that start is also 1×, and the first incoming transfer resets the
-/// clock the same way the hook resets a record it created itself.
+/// time from that start is also 1×, and the first incoming transfer starts the
+/// clock at that moment, the same as for a record the hook created itself.
 pub fn neutral_holder(owner: Pubkey, mint: Pubkey, bump: u8, holder_index: u128) -> Holder {
     Holder {
         owner,
@@ -267,28 +211,22 @@ pub fn metadata_account_len(
         .map_err(|_| error!(LaunchError::BadHookAccounts))
 }
 
-pub fn process(program_id: &Pubkey, accounts: &[AccountInfo], data: &[u8]) -> Result<()> {
-    if program_id != &crate::ID {
-        return err!(LaunchError::BadHookAccounts);
-    }
-    let amount = match TransferHookInstruction::unpack(data) {
-        Ok(TransferHookInstruction::Execute { amount }) => amount,
-        _ => return err!(LaunchError::BadHookAccounts),
-    };
-    if accounts.len() < MIN_ACCOUNTS {
-        return err!(LaunchError::BadHookAccounts);
-    }
-
-    let source = &accounts[0];
-    let mint_ai = &accounts[1];
-    let destination = &accounts[2];
-    let authority = &accounts[3];
-    let extra_metas = &accounts[4];
-    let source_holder = &accounts[5];
-    let dest_holder = &accounts[6];
-    let pool_ai = &accounts[7];
-    let system_ai = &accounts[8];
-
+/// Checkpoints the holder books for one Token-2022 transfer. Called only from
+/// `hook_transfer`, whose signer check proves the hook program forwarded it.
+/// Every account is still re-checked here.
+#[allow(clippy::too_many_arguments)]
+pub fn process<'a>(
+    source: &AccountInfo<'a>,
+    mint_ai: &AccountInfo<'a>,
+    destination: &AccountInfo<'a>,
+    authority: &AccountInfo<'a>,
+    source_holder: &AccountInfo<'a>,
+    dest_holder: &AccountInfo<'a>,
+    pool_ai: &AccountInfo<'a>,
+    system_ai: &AccountInfo<'a>,
+    amount: u64,
+) -> Result<()> {
+    let program_id = &crate::ID;
     let token_program = anchor_spl::token_2022::ID;
     require!(
         *source.owner == token_program
@@ -297,27 +235,23 @@ pub fn process(program_id: &Pubkey, accounts: &[AccountInfo], data: &[u8]) -> Re
         LaunchError::BadHookAccounts
     );
 
-    let (source_owner, source_mint, source_flag) = read_token(source)?;
-    let (dest_owner, dest_mint, dest_flag) = read_token(destination)?;
+    let (source_owner, source_mint, source_flag, source_amount) = read_token(source)?;
+    let (dest_owner, dest_mint, dest_flag, dest_amount) = read_token(destination)?;
     let mint_key = mint_ai.key();
     require!(
         source_mint == mint_key && dest_mint == mint_key,
         LaunchError::BadHookAccounts
     );
-    // Reject a direct call before any account is created.
+    // Only Token-2022 sets `transferring`, and only while it runs this
+    // mint's hook. Reject anything else before any account is created.
     hook_writes(source_flag, dest_flag, 0)?;
 
     let hook_program = read_hook_program(mint_ai)?;
-    require!(hook_program == *program_id, LaunchError::BadHookAccounts);
+    require!(hook_program == HOOK_PROGRAM_ID, LaunchError::BadHookAccounts);
 
     let (pool_pda, pool_bump) =
         Pubkey::find_program_address(&[b"pool", mint_key.as_ref()], program_id);
     require!(pool_ai.key() == pool_pda, LaunchError::BadHookAccounts);
-    require!(
-        extra_metas.key() == get_extra_account_metas_address(&mint_key, program_id)
-            && extra_metas.owner == program_id,
-        LaunchError::BadHookAccounts
-    );
     require!(
         system_ai.key() == system_program::ID,
         LaunchError::BadHookAccounts
@@ -341,27 +275,37 @@ pub fn process(program_id: &Pubkey, accounts: &[AccountInfo], data: &[u8]) -> Re
     if !hook_writes(source_flag, dest_flag, pool.busy)? {
         return Ok(());
     }
-    // One record per owner. Writing both aliases would reset the clock.
-    if amount == 0 || source_owner == dest_owner || source_holder.key() == dest_holder.key() {
+    if amount == 0 {
         return Ok(());
     }
 
-    let source_is_holder = counts_as_holder(
-        &source.key(),
-        &source_owner,
-        &pool.coin_vault,
-        &pool_pda,
-        program_id,
-        &config_pda,
-    );
-    let dest_is_holder = counts_as_holder(
-        &destination.key(),
-        &dest_owner,
-        &pool.coin_vault,
-        &pool_pda,
-        program_id,
-        &config_pda,
-    );
+    // Only the owner's associated token account counts. The holder record then
+    // mirrors exactly one token account, so it can be reconciled with that
+    // account's balance (a direct burn does not run this hook).
+    let source_is_holder = is_owner_ata(&source.key(), &source_owner, &mint_key)
+        && counts_as_holder(
+            &source.key(),
+            &source_owner,
+            &pool.coin_vault,
+            &pool_pda,
+            program_id,
+            &config_pda,
+        );
+    let dest_is_holder = is_owner_ata(&destination.key(), &dest_owner, &mint_key)
+        && counts_as_holder(
+            &destination.key(),
+            &dest_owner,
+            &pool.coin_vault,
+            &pool_pda,
+            program_id,
+            &config_pda,
+        );
+    // One record per owner. When both sides are the same record (a transfer
+    // into the same account), nothing changes. A same-owner move between the
+    // associated account and another account changes only one side.
+    if source_holder.key() == dest_holder.key() && source_is_holder == dest_is_holder {
+        return Ok(());
+    }
 
     let mut sender_record = if source_is_holder {
         load_holder(source_holder, source_owner, mint_key, source_bump)?
@@ -385,6 +329,15 @@ pub fn process(program_id: &Pubkey, accounts: &[AccountInfo], data: &[u8]) -> Re
         None
     };
 
+    // The token program runs the hook after it moved the coins, so the
+    // pre-transfer balances are recovered from the post-transfer ones.
+    let source_before = source_amount
+        .checked_add(amount)
+        .ok_or_else(|| error!(LaunchError::Overflow))?;
+    let dest_before = dest_amount
+        .checked_sub(amount)
+        .ok_or_else(|| error!(LaunchError::BadHookAccounts))?;
+
     let mut pool_books = PoolBooks::load(&pool);
     let mut sender_books = sender_record
         .as_ref()
@@ -398,17 +351,24 @@ pub fn process(program_id: &Pubkey, accounts: &[AccountInfo], data: &[u8]) -> Re
     let before_sender = sender_books.clone();
     let before_recipient = recipient_books.clone();
     let now = Clock::get()?.unix_timestamp;
-    apply_holder_transfer(
-        &mut pool_books,
-        &mut sender_books,
-        &mut recipient_books,
-        amount,
-        now,
-        false,
-        sender_record.is_some(),
-        recipient_record.is_some(),
-    )
-    .map_err(crate::map_book)?;
+    let sender_side = if sender_record.is_some() {
+        Some(TransferSide {
+            books: &mut sender_books,
+            before: Some(source_before),
+        })
+    } else {
+        None
+    };
+    let recipient_side = if recipient_record.is_some() {
+        Some(TransferSide {
+            books: &mut recipient_books,
+            before: Some(dest_before),
+        })
+    } else {
+        None
+    };
+    apply_hook_transfer(&mut pool_books, sender_side, recipient_side, amount, now)
+        .map_err(crate::map_book)?;
 
     if let Some(holder) = sender_record.as_mut() {
         if sender_books != before_sender {
@@ -430,7 +390,39 @@ pub fn process(program_id: &Pubkey, accounts: &[AccountInfo], data: &[u8]) -> Re
     Ok(())
 }
 
-fn read_token(account: &AccountInfo) -> Result<(Pubkey, Pubkey, bool)> {
+/// True when `account` is the owner's associated Token-2022 account for `mint`.
+pub fn is_owner_ata(account: &Pubkey, owner: &Pubkey, mint: &Pubkey) -> bool {
+    let (ata, _) = Pubkey::find_program_address(
+        &[
+            owner.as_ref(),
+            anchor_spl::token_2022::ID.as_ref(),
+            mint.as_ref(),
+        ],
+        &anchor_spl::associated_token::ID,
+    );
+    *account == ata
+}
+
+/// Balance of a holder's coin account for `sync_holder`. A closed account (an
+/// empty system account) is zero. Anything else must be a Token-2022 account
+/// of `mint` owned by `owner`.
+pub fn coin_account_balance(account: &AccountInfo, owner: &Pubkey, mint: &Pubkey) -> Result<u64> {
+    if *account.owner == system_program::ID && account.data_is_empty() {
+        return Ok(0);
+    }
+    require!(
+        *account.owner == anchor_spl::token_2022::ID,
+        LaunchError::BadHookAccounts
+    );
+    let (token_owner, token_mint, _, amount) = read_token(account)?;
+    require!(
+        token_owner == *owner && token_mint == *mint,
+        LaunchError::BadHookAccounts
+    );
+    Ok(amount)
+}
+
+fn read_token(account: &AccountInfo) -> Result<(Pubkey, Pubkey, bool, u64)> {
     let data = account.try_borrow_data()?;
     let state = PodStateWithExtensions::<PodAccount>::unpack(&data)
         .map_err(|_| error!(LaunchError::BadHookAccounts))?;
@@ -438,7 +430,12 @@ fn read_token(account: &AccountInfo) -> Result<(Pubkey, Pubkey, bool)> {
         .get_extension::<TransferHookAccount>()
         .map(|ext| bool::from(ext.transferring))
         .unwrap_or(false);
-    Ok((state.base.owner, state.base.mint, flag))
+    Ok((
+        state.base.owner,
+        state.base.mint,
+        flag,
+        u64::from(state.base.amount),
+    ))
 }
 
 fn read_hook_program(mint_ai: &AccountInfo) -> Result<Pubkey> {
@@ -633,7 +630,6 @@ mod tests {
         PoolBooks,
     };
     use crate::rules::{WEIGHT_ONE_BPS, WEIGHT_TWO_BPS};
-    use anchor_lang::solana_program::instruction::AccountMeta;
 
     #[test]
     fn hook_rejects_calls_that_are_not_transferring() {
@@ -665,71 +661,6 @@ mod tests {
         assert!(!counts_as_holder(
             &ata, &config, &vault, &pool, &program, &config
         ));
-    }
-
-    #[test]
-    fn extra_metas_resolve_holder_and_pool() {
-        let mint = key(11);
-        let source_owner = key(12);
-        let dest_owner = key(13);
-        let source = key(14);
-        let dest = key(15);
-        let authority = key(16);
-        let (list, _) =
-            Pubkey::find_program_address(&[EXTRA_METAS_SEED, mint.as_ref()], &crate::ID);
-        assert_eq!(list, get_extra_account_metas_address(&mint, &crate::ID));
-
-        let metas = extra_account_metas();
-        assert_eq!(metas.len(), 4);
-        let space = ExtraAccountMetaList::size_of(metas.len()).unwrap();
-        assert_eq!(space, extra_metas_space());
-        let mut data = vec![0u8; space];
-        ExtraAccountMetaList::init::<ExecuteInstruction>(&mut data, &metas).unwrap();
-
-        let source_data = token_bytes(&source_owner);
-        let dest_data = token_bytes(&dest_owner);
-        let accounts = [
-            (source, source_data),
-            (mint, Vec::new()),
-            (dest, dest_data),
-            (authority, Vec::new()),
-        ];
-        let lookup = |index: usize| {
-            accounts
-                .get(index)
-                .map(|(key, bytes)| (key, Some(bytes.as_slice())))
-        };
-
-        let source_holder = metas[0].resolve(&[], &crate::ID, lookup).unwrap();
-        let (expected_source, _) = Pubkey::find_program_address(
-            &[b"holder", mint.as_ref(), source_owner.as_ref()],
-            &crate::ID,
-        );
-        assert_eq!(source_holder.pubkey, expected_source);
-        assert!(source_holder.is_writable);
-        assert!(!source_holder.is_signer);
-
-        let dest_holder = metas[1].resolve(&[], &crate::ID, lookup).unwrap();
-        let (expected_dest, _) = Pubkey::find_program_address(
-            &[b"holder", mint.as_ref(), dest_owner.as_ref()],
-            &crate::ID,
-        );
-        assert_eq!(dest_holder.pubkey, expected_dest);
-        assert!(dest_holder.is_writable);
-        assert!(!dest_holder.is_signer);
-
-        let pool = metas[2].resolve(&[], &crate::ID, lookup).unwrap();
-        let (expected_pool, _) =
-            Pubkey::find_program_address(&[b"pool", mint.as_ref()], &crate::ID);
-        assert_eq!(pool.pubkey, expected_pool);
-        assert!(pool.is_writable);
-        assert!(!pool.is_signer);
-
-        let system = metas[3].resolve(&[], &crate::ID, lookup).unwrap();
-        assert_eq!(
-            system,
-            AccountMeta::new_readonly(system_program::ID, false)
-        );
     }
 
     #[test]
@@ -770,7 +701,9 @@ mod tests {
         assert!(src.contains("AuthorityType::FreezeAccount"));
         assert_eq!(src.matches("set_authority(").count(), 2);
         assert_eq!(src.matches(&format!("mint_{}(", "to")).count(), 1);
-        assert!(src.contains("fn transfer_hook"));
+        assert!(src.contains("fn hook_transfer("));
+        assert!(!src.contains("fn transfer_hook"));
+        assert!(src.contains("#[account(executable, address = HOOK_PROGRAM_ID)]"));
         // This file must not move coins. The names are split so the scan is real.
         let own = include_str!("hook.rs");
         for name in [
@@ -1121,11 +1054,5 @@ mod tests {
 
     fn key(byte: u8) -> Pubkey {
         Pubkey::new_from_array([byte; 32])
-    }
-
-    fn token_bytes(owner: &Pubkey) -> Vec<u8> {
-        let mut data = vec![0u8; 165];
-        data[32..64].copy_from_slice(owner.as_ref());
-        data
     }
 }

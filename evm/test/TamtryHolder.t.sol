@@ -3,6 +3,8 @@ pragma solidity 0.8.31;
 
 import {TamtryCoin} from "../src/TamtryCoin.sol";
 import {NothingOwed, NotAHolder} from "../src/TamtryErrors.sol";
+import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
+import {TamtryMath} from "../src/TamtryMath.sol";
 import {Fixture} from "./Fixture.sol";
 
 contract TamtryHolderTest is Fixture {
@@ -38,7 +40,7 @@ contract TamtryHolderTest is Fixture {
         assertTrue(bobSince != aliceSince);
     }
 
-    function test_addingBalanceResetsTheHoldClock() public {
+    function test_addingBalanceAveragesTheHoldClock() public {
         vm.prank(alice);
         coin.swap(TamtryCoin.Side.Buy, 1 ether, 1, block.timestamp);
         (,,, uint64 weight, uint64 since,) = _h(alice);
@@ -50,14 +52,19 @@ contract TamtryHolderTest is Fixture {
         (,,, weight, since,) = _h(alice);
         assertEq(weight, 10_000);
         assertEq(since, uint64(t0));
+        uint256 oldBal = coin.balanceOf(alice);
         vm.prank(alice);
         coin.swap(TamtryCoin.Side.Buy, 1 ether, 1, block.timestamp);
         uint256 bal;
         uint256 pending;
         (bal, pending,, weight, since,) = _h(alice);
         assertEq(bal, coin.balanceOf(alice));
-        assertEq(since, uint64(block.timestamp));
-        assertEq(weight, 10_000);
+        // Balance-weighted start: old coins keep their 30 days, new coins bring 0.
+        uint256 heldFor = Math.mulDiv(oldBal, 30 days, bal, Math.Rounding.Ceil);
+        assertEq(since, uint64(block.timestamp - heldFor));
+        assertEq(uint256(weight), TamtryMath.holdWeightBps(heldFor));
+        assertGt(uint256(weight), 10_000);
+        assertLt(uint256(weight), 20_000);
         assertGe(pending, accruedBefore);
 
         uint64 kept = since;
@@ -136,8 +143,9 @@ contract TamtryHolderTest is Fixture {
         vm.prank(alice);
         coin.swap(TamtryCoin.Side.Buy, 2 ether, 1, block.timestamp);
         (,,, aliceWeight, aliceSince,) = _h(alice);
-        assertEq(aliceWeight, 10_000);
-        assertEq(aliceSince, uint64(block.timestamp));
+        assertLt(aliceWeight, 20_000);
+        assertGt(aliceSince, uint64(t0));
+        assertLt(aliceSince, uint64(block.timestamp));
         (,,, bobWeight,,) = _h(bob);
         assertEq(bobWeight, 20_000);
 
@@ -212,6 +220,66 @@ contract TamtryHolderTest is Fixture {
         assertEq(weth.balanceOf(alice) - before, atOne);
         (,,, uint64 weight,,) = _h(alice);
         assertEq(weight, 20_000);
+    }
+
+    /// Before the fix any incoming transfer, even 1 wei, reset the recipient
+    /// to 1x. Dust now moves the clock by about `held * dust / balance`.
+    function test_dustCannotResetALongHoldersClock() public {
+        vm.prank(alice);
+        coin.swap(TamtryCoin.Side.Buy, 2 ether, 1, block.timestamp);
+        vm.prank(bob);
+        coin.swap(TamtryCoin.Side.Buy, 1 ether, 1, block.timestamp);
+        vm.warp(t0 + 31 days);
+        for (uint256 i = 0; i < 50; i++) {
+            vm.prank(bob);
+            coin.transfer(alice, 1);
+        }
+        (uint256 bal,,, uint64 weight, uint64 since,) = _h(alice);
+        assertEq(bal, coin.balanceOf(alice));
+        assertEq(weight, 20_000);
+        // 50 wei against a balance of ~1e24 atoms does not move the start at all.
+        assertEq(uint256(since), t0);
+
+        // A larger gift moves the clock in proportion: doubling the balance
+        // halves the hold time.
+        uint256 aliceBal = coin.balanceOf(alice);
+        uint256 bobAll = coin.balanceOf(bob);
+        vm.prank(bob);
+        coin.transfer(alice, bobAll);
+        (bal,,, weight, since,) = _h(alice);
+        uint256 heldFor = Math.mulDiv(aliceBal, block.timestamp - t0, bal, Math.Rounding.Ceil);
+        assertEq(uint256(block.timestamp) - uint256(since), heldFor);
+        assertLt(heldFor, 31 days);
+        assertEq(uint256(weight), TamtryMath.holdWeightBps(block.timestamp - uint256(since)));
+    }
+
+    /// An aged dust bag topped up with a large buy must not get 2x on the new coins.
+    function test_agedDustPlusLargeBuyStaysNearOneX() public {
+        vm.prank(alice);
+        coin.swap(TamtryCoin.Side.Buy, 0.001 ether, 1, block.timestamp);
+        vm.warp(t0 + 60 days);
+        vm.prank(alice);
+        coin.swap(TamtryCoin.Side.Buy, 50 ether, 1, block.timestamp);
+        (,,, uint64 weight,,) = _h(alice);
+        assertLt(uint256(weight), 10_100);
+    }
+
+    function testFuzz_incomingCoinsNeverRaiseTheHoldTime(uint256 gift, uint256 waitSecs) public {
+        vm.prank(alice);
+        coin.swap(TamtryCoin.Side.Buy, 1 ether, 1, block.timestamp);
+        vm.prank(bob);
+        coin.swap(TamtryCoin.Side.Buy, 1 ether, 1, block.timestamp);
+        waitSecs = bound(waitSecs, 0, 90 days);
+        vm.warp(t0 + waitSecs);
+        gift = bound(gift, 1, coin.balanceOf(bob));
+        uint256 before = coin.balanceOf(alice);
+        vm.prank(bob);
+        coin.transfer(alice, gift);
+        (uint256 bal,,, uint64 weight, uint64 since,) = _h(alice);
+        uint256 heldFor = block.timestamp - uint256(since);
+        assertLe(heldFor, waitSecs);
+        assertEq(heldFor, Math.mulDiv(before, waitSecs, bal, Math.Rounding.Ceil));
+        assertEq(uint256(weight), TamtryMath.holdWeightBps(heldFor));
     }
 
     function _h(address account)

@@ -11,7 +11,7 @@ description = "Tamtry launch authorization server. Holds no operator key."
 tamtry-message = { path = "../crates/tamtry-message", features = ["eip712"] }
 # Request and response JSON. Exact versions already used elsewhere in the workspace.
 serde = { version = "=1.0.229", features = ["derive"] }
-serde_json = "=1.0.154"
+serde_json = "=1.0.157"
 # Solana base58 addresses. Already in the workspace lockfile.
 bs58 = "=0.5.1"
 # Verify Solana creator signatures and operator signatures. Test signer only.

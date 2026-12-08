@@ -41,11 +41,22 @@ pub const HOLD_HOUR_SECS: u64 = 3_600;
 pub const HOLD_MONTH_SECS: u64 = 30 * 24 * 3_600;
 pub const WEIGHT_ONE_BPS: u64 = 10_000;
 pub const WEIGHT_TWO_BPS: u64 = 20_000;
+/// One buyback crank spends at most 1% of the quote reserve. A 1% buy moves
+/// the spot price by about 2%, below the ~6% round-trip trade fee, so an
+/// atomic buy-crank-sell sandwich loses money.
+pub const MAX_CRANK_BPS: u64 = 100;
+/// Minimum seconds between two buyback cranks on one pool, so capped cranks
+/// cannot be chained inside one transaction or one slot.
+pub const CRANK_INTERVAL_SECS: i64 = 600;
+/// Delay between `rotate_operator` and the earliest `apply_operator`. Same
+/// 48 hours as the EVM factory's `OPERATOR_CHANGE_DELAY`.
+pub const OPERATOR_CHANGE_DELAY_SECS: i64 = 48 * 3_600;
 
 #[allow(dead_code)]
 pub const SLICE_INSTRUCTIONS: &[&str] = &["init", "set_quote", "create_coin"];
 
-/// Named instructions. The transfer hook is a fallback, not an entry here.
+/// Named instructions. The Token-2022 transfer hook is a separate program
+/// (`programs/tamtry-hook`); `hook_transfer` is the one instruction it calls.
 /// There is no liquidity withdrawal and no extra mint.
 #[allow(dead_code)]
 pub const PROGRAM_INSTRUCTIONS: &[&str] = &[
@@ -58,6 +69,11 @@ pub const PROGRAM_INSTRUCTIONS: &[&str] = &[
     "crank_buyback",
     "withdraw_protocol",
     "open_holder",
+    "revoke_operator",
+    "rotate_operator",
+    "apply_operator",
+    "sync_holder",
+    "hook_transfer",
 ];
 
 const _: () = assert!(SPLIT_PROTOCOL + SPLIT_CREATOR + SPLIT_HOLDER + SPLIT_BUYBACK == 100);
@@ -271,6 +287,34 @@ pub fn authorization_fresh(now: i64, expiry: i64) -> bool {
     }
 }
 
+/// Token-2022 extensions a quote mint may carry. Everything else is refused.
+pub fn quote_extensions_allowed(
+    types: &[anchor_spl::token_2022::spl_token_2022::extension::ExtensionType],
+) -> bool {
+    use anchor_spl::token_2022::spl_token_2022::extension::ExtensionType;
+    types
+        .iter()
+        .all(|t| matches!(t, ExtensionType::MetadataPointer | ExtensionType::TokenMetadata))
+}
+
+/// Largest buyback spend allowed against `quote_reserve` in one crank.
+pub fn crank_cap(quote_reserve: u64) -> u64 {
+    // 1% of a u64 always fits in u64.
+    (u128::from(quote_reserve) * u128::from(MAX_CRANK_BPS) / u128::from(BPS_DENOMINATOR)) as u64
+}
+
+/// `last == 0` means the pool was never cranked. A backwards clock or an
+/// overflowing window refuses the crank.
+pub fn crank_allowed(last: i64, now: i64) -> bool {
+    if last == 0 {
+        return true;
+    }
+    match last.checked_add(CRANK_INTERVAL_SECS) {
+        Some(ready) => now >= ready,
+        None => false,
+    }
+}
+
 /// Overflow refuses the launch instead of wrapping the window.
 pub fn cooldown_allows(last: Option<i64>, now: i64) -> bool {
     match last {
@@ -417,9 +461,30 @@ pub fn hold_weight_bps(held_secs: u64) -> u64 {
     }
 }
 
-/// A balance increase settles accrued rights, then the hold clock starts over.
-pub fn clock_after_balance_increase(now: i64) -> i64 {
-    now
+/// Hold clock after a balance increase: the balance-weighted average of the
+/// old coins' hold start and `now`. The new coins bring zero hold time, so the
+/// elapsed time is scaled by `old_balance / new_balance`, rounded down. Dust
+/// barely moves a large holder's clock, and a small aged bag topped up with a
+/// large buy ends up close to 1x. The scaled time rounds up, so a stream of
+/// 1-atom transfers cannot shave a second off the clock each time. It never
+/// exceeds `old_elapsed`. Returns the new start and its elapsed time.
+pub fn clock_after_balance_increase(
+    old_balance: u64,
+    old_elapsed: u64,
+    new_balance: u64,
+    now: i64,
+) -> (i64, u64) {
+    if new_balance == 0 || old_balance == 0 || old_elapsed == 0 {
+        return (now, 0);
+    }
+    let scaled = (u128::from(old_balance.min(new_balance)) * u128::from(old_elapsed))
+        .div_ceil(u128::from(new_balance));
+    // `scaled <= old_elapsed`, which itself came from `now - since`.
+    let elapsed = u64::try_from(scaled).unwrap_or(old_elapsed).min(old_elapsed);
+    match i64::try_from(elapsed).ok().and_then(|e| now.checked_sub(e)) {
+        Some(since) if since > 0 => (since, elapsed),
+        _ => (now, 0),
+    }
 }
 
 #[cfg(test)]
@@ -946,7 +1011,20 @@ mod tests {
         assert!(hold_weight_bps(mid) > 10_000 && hold_weight_bps(mid) < 20_000);
         assert_eq!(hold_weight_bps(HOLD_MONTH_SECS), 20_000);
         assert_eq!(hold_weight_bps(HOLD_MONTH_SECS + 10), 20_000);
-        assert_eq!(clock_after_balance_increase(50), 50);
+        assert_eq!(clock_after_balance_increase(0, 0, 10, 50), (50, 0));
+        assert_eq!(clock_after_balance_increase(10, 0, 20, 50), (50, 0));
+        // Half old, half new: half the hold time, rounded up.
+        assert_eq!(clock_after_balance_increase(10, 101, 20, 1_000), (949, 51));
+        // Dust against a large balance rounds back to the full hold time.
+        assert_eq!(
+            clock_after_balance_increase(1_000_000, 500, 1_000_001, 10_000),
+            (9_500, 500)
+        );
+        // Never more than the old hold time, whatever the inputs.
+        for (old, held, new) in [(1u64, 9u64, 1u64), (7, 3, 5), (u64::MAX, u64::from(u32::MAX), u64::MAX)] {
+            let (_, after) = clock_after_balance_increase(old, held, new, i64::MAX);
+            assert!(after <= held);
+        }
     }
 
     #[test]
@@ -964,5 +1042,50 @@ mod tests {
                 data: Box::leak(self.data.to_vec().into_boxed_slice()),
             }
         }
+    }
+
+    #[test]
+    fn crank_interval_is_enforced() {
+        use super::{crank_allowed, crank_cap, CRANK_INTERVAL_SECS};
+        let t = 1_700_000_000i64;
+        assert!(crank_allowed(0, t));
+        assert!(!crank_allowed(t, t));
+        assert!(!crank_allowed(t, t + CRANK_INTERVAL_SECS - 1));
+        assert!(crank_allowed(t, t + CRANK_INTERVAL_SECS));
+        assert!(!crank_allowed(t, t - 1));
+        assert!(!crank_allowed(i64::MAX, i64::MAX));
+        assert_eq!(crank_cap(10_000), 100);
+        assert_eq!(crank_cap(99), 0);
+        assert_eq!(crank_cap(u64::MAX), u64::MAX / 100);
+    }
+
+    #[test]
+    fn quote_mint_extensions_are_allowlisted() {
+        use super::quote_extensions_allowed;
+        use anchor_spl::token_2022::spl_token_2022::extension::ExtensionType;
+        assert!(quote_extensions_allowed(&[]));
+        assert!(quote_extensions_allowed(&[
+            ExtensionType::MetadataPointer,
+            ExtensionType::TokenMetadata
+        ]));
+        for bad in [
+            ExtensionType::TransferFeeConfig,
+            ExtensionType::TransferHook,
+            ExtensionType::PermanentDelegate,
+            ExtensionType::DefaultAccountState,
+            ExtensionType::NonTransferable,
+            ExtensionType::ConfidentialTransferMint,
+            ExtensionType::MintCloseAuthority,
+        ] {
+            assert!(
+                !quote_extensions_allowed(&[ExtensionType::MetadataPointer, bad]),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn operator_change_delay_matches_the_evm_factory() {
+        assert_eq!(super::OPERATOR_CHANGE_DELAY_SECS, 172_800);
     }
 }

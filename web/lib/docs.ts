@@ -14,7 +14,7 @@ export const DOCS: { title: string; lede: string; blocks: DocBlock[] } = {
     },
     {
       heading: "Holders",
-      body: "Under one hour the weight is 1×. It rises in a straight line to 2× at day 30. Adding to a balance settles what is already owed, then the clock starts over. Selling does not reset the clock. A transfer does not carry the clock to the next wallet. On Solana the app calls open_holder before a first buy so the recipient has a record.",
+      body: "Under one hour the weight is 1×. It rises in a straight line to 2× at day 30. Adding to a balance settles what is already owed, then the clock moves to the balance-weighted average of the old start and now, so a small top-up barely moves it and dust sent by someone else cannot reset it. Selling does not reset the clock. A transfer does not carry the clock to the next wallet. On Solana the app calls open_holder before a first buy so the recipient has a record.",
     },
     {
       heading: "What a launch fixes",

@@ -1,0 +1,35 @@
+[package]
+name = "tamtry-hook"
+version = "0.1.0"
+edition = "2021"
+description = "Token-2022 transfer hook for Tamtry coins"
+license = "MIT"
+
+[lib]
+crate-type = ["cdylib", "lib"]
+name = "tamtry_hook"
+
+[features]
+# Same rule as tamtry-solana: pass exactly one cluster, for example
+# `--no-default-features --features solana-localnet`. It is forwarded to the
+# tamtry-solana library this program reads the pool layout and ids from.
+solana-mainnet = ["tamtry-solana/solana-mainnet"]
+solana-devnet = ["tamtry-solana/solana-devnet"]
+solana-localnet = ["tamtry-solana/solana-localnet"]
+no-entrypoint = []
+no-idl = []
+no-log-ix-name = []
+cpi = ["no-entrypoint"]
+idl-build = ["anchor-lang/idl-build", "anchor-spl/idl-build", "tamtry-solana/idl-build"]
+
+[dependencies]
+# Library only: `no-entrypoint` keeps the main program's entrypoint out of this binary.
+tamtry-solana = { path = "../tamtry-solana", default-features = false, features = ["no-entrypoint"] }
+anchor-lang = { version = "1.2.2", features = ["init-if-needed"] }
+anchor-spl = { version = "1.2.2", features = ["token", "token_2022", "associated_token"] }
+# Same solana-sdk 3 / spl-pod 0.7 / TLV 0.9 line already locked by anchor-spl 1.2.2.
+spl-tlv-account-resolution = "=0.11.4"
+spl-transfer-hook-interface = "=2.1.0"
+
+[dev-dependencies]
+sha2 = "0.10"

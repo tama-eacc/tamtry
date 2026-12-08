@@ -57,13 +57,42 @@ Before any deploy, build with that one feature and confirm the artifact:
 ```
 cargo-build-sbf --manifest-path programs/tamtry-solana/Cargo.toml \
   --no-default-features --features solana-mainnet
+cargo-build-sbf --manifest-path programs/tamtry-hook/Cargo.toml \
+  --no-default-features --features solana-mainnet
 scripts/check-solana-artifact.sh target/deploy/tamtry_solana.so mainnet
 ```
 
 Use `solana-devnet` or `solana-localnet` for those clusters. The script checks
 that the `.so` contains that chain id and neither of the other two. Do not
 deploy an artifact that fails the check. Tests and the local LiteSVM harness
-pass `--features solana-localnet` the same way.
+pass `--features solana-localnet` the same way. The hook program carries no
+chain id (it never sees the authorization message), so the script does not
+apply to it. Build each program with its own `--manifest-path`: the hook links
+`tamtry-solana` as a library with `no-entrypoint`, and a combined build would
+unify that feature into the main program.
+
+### Transfer-hook boundary
+
+Every Tamtry mint names the separate `tamtry-hook` program as its Token-2022
+transfer hook, permanently (the hook authority is revoked in `create_coin`).
+The holder books live in `tamtry-solana`. The hook forwards a wallet transfer
+to `tamtry-solana::hook_transfer`, signed by its `["hook-authority"]` PDA, and
+skips the call while the pool is busy inside a `swap`, so no call re-enters
+`tamtry-solana`.
+
+* A direct or spoofed `Execute` fails: Token-2022 sets the `transferring` flag
+  on both token accounts only while it runs this mint's hook, and the hook and
+  `hook_transfer` both require it.
+* Only the hook program can sign for `hook-authority`. `hook_transfer` also
+  re-derives the holder and pool PDAs from the token accounts and the mint,
+  and checks that the mint's hook is `HOOK_PROGRAM_ID`.
+* Only `create_coin` can write a mint's extra-account-metas list: the hook
+  requires the Tamtry config PDA as signer.
+* The hook program's upgrade authority is in the trust base. A malicious hook
+  upgrade could pass a false amount into `hook_transfer` during a real
+  transfer and skew the holder books, or block every coin transfer. Use the
+  same hardware-backed multisig as the main program's upgrade authority, and
+  treat a hook upgrade with the same care.
 
 The preimage also contains SHA-256 of the metadata URI. The URI has to be
 `https://` or `ipfs://`. It cannot contain `@`, whitespace, a double quote,
@@ -258,8 +287,9 @@ chain.
 
 If a bearer leaks, the thief can ask that signer to sign until the signer
 refuses them. The signer must check the bearer with a constant-time compare
-and must re-check every field itself. Solana has no operator-rotation
-instruction and stores the operator at `init`. The factory operator is rotated with `rotateOperator`. That call revokes the
+and must re-check every field itself. On Solana the multisig calls
+`revoke_operator` (immediate stop) or `rotate_operator` (immediate stop plus a
+48-hour proposal that anyone completes with `apply_operator`). The factory operator is rotated with `rotateOperator`. That call revokes the
 current key in the same transaction, so launches stop immediately, then starts
 a fresh 48-hour proposal. `proposeOperator` reverts `OperatorStillActive`
 while an operator is still live. The owner can also call `revokeOperator`
@@ -422,11 +452,16 @@ id in one process is refused.
   the proxy must rate-limit too. This process cannot see a flood the proxy
   has already accepted.
 - Allowed browser origins are an exact list. There is no wildcard.
-- Outbound signer calls are HTTP without credentials in the URL. Put the
-  signer on a private network, or terminate TLS in front of it (for example a
-  local proxy). Do not send the bearer across the public internet in clear
-  text. The URL must be `http://host:port/path` with an explicit port and no
-  userinfo.
+- Outbound signer calls are plain HTTP without credentials in the URL, and
+  the bearer is sent in a header. The server therefore only talks to a signer
+  on this machine: every signer URL (Solana and each EVM chain, from the file
+  or the environment) must be `http://127.0.0.1:port/path`,
+  `http://[::1]:port/path`, or `http://localhost:port/path`, with an explicit
+  port and no userinfo. Any other URL, including `https://` (this client has
+  no TLS), makes startup fail. At connect time the resolved address must also
+  be loopback, so a `localhost` entry that points elsewhere is refused. To use
+  a signer on another machine, run a local TLS client tunnel (for example
+  stunnel or an mTLS sidecar) on loopback and point `signer_url` at it.
 
 ## Logs and responses
 

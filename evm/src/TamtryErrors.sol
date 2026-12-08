@@ -36,3 +36,4 @@ error OperatorStillActive();
 error OperatorTimelock();
 error RenounceDisabled();
 error KInvariant();
+error CrankTooSoon();
