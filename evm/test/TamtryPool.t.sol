@@ -4,6 +4,7 @@ pragma solidity 0.8.31;
 import {TamtryCoin} from "../src/TamtryCoin.sol";
 import {TamtryMath} from "../src/TamtryMath.sol";
 import {
+    CrankTooSoon,
     DeadlineExpired,
     EmptyReserve,
     InsufficientBalance,
@@ -125,6 +126,10 @@ contract TamtryPoolTest is Fixture {
         coin.crankBuyback(0, 1, block.timestamp);
 
         coin.crankBuyback(chest / 2, quoted == 0 ? 0 : 1, block.timestamp);
+        // One crank per block.
+        vm.expectRevert(CrankTooSoon.selector);
+        coin.crankBuyback(1, 0, block.timestamp);
+        vm.warp(block.timestamp + TamtryMath.CRANK_INTERVAL_SECS);
         // The call above may have used chest/2. Re-read and finish the chest exactly.
         uint256 left = coin.buybackOwed();
         c0 = coin.coinReserve();
@@ -140,6 +145,7 @@ contract TamtryPoolTest is Fixture {
         assertEq(coin.creatorOwed(), creatorOwed);
         assertEq(coin.holderOwed(), holderPot);
         assertTrue(_k(c0, q0, coin.coinReserve(), coin.quoteReserve()));
+        vm.warp(block.timestamp + TamtryMath.CRANK_INTERVAL_SECS);
         vm.expectRevert(NothingOwed.selector);
         coin.crankBuyback(10, 1, block.timestamp);
         assertLt(coin.totalSupply(), supply);

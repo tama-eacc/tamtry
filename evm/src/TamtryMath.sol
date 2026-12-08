@@ -26,6 +26,14 @@ library TamtryMath {
     uint256 internal constant WEIGHT_TWO_BPS = 20_000;
     uint256 internal constant INDEX_PRECISION = 1e18;
     uint256 internal constant COIN_SUFFIX = 0x7a6c;
+    /// One buyback crank spends at most 1% of the quote reserve. A 1% buy moves
+    /// the spot price by about 2%, which is below the ~6% round-trip trade fee,
+    /// so sandwiching a crank (buy, crank, sell) loses money.
+    uint256 internal constant MAX_CRANK_BPS = 100;
+    /// Minimum time between two buyback cranks on one coin. Chaining several
+    /// capped cranks then needs the attacker to hold an open position for at
+    /// least this long per step, exposed to ordinary trading.
+    uint256 internal constant CRANK_INTERVAL_SECS = 600;
 
     struct BuyQuote {
         uint256 fee;
@@ -126,6 +134,11 @@ library TamtryMath {
 
     function hasCoinSuffix(address coin) internal pure returns (bool) {
         return uint160(coin) & 0xffff == COIN_SUFFIX;
+    }
+
+    /// Largest buyback spend allowed against `quoteReserve` in one crank.
+    function crankCap(uint256 quoteReserve) internal pure returns (uint256) {
+        return Math.mulDiv(quoteReserve, MAX_CRANK_BPS, BPS_DENOMINATOR);
     }
 
     function quoteFee(uint256 amount) internal pure returns (uint256) {

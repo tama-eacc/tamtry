@@ -8,6 +8,7 @@ import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol
 import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 import {TamtryMath} from "./TamtryMath.sol";
 import {
+    CrankTooSoon,
     DeadlineExpired,
     EmptyReserve,
     EthNotAccepted,
@@ -61,6 +62,8 @@ contract TamtryCoin is ERC20, ReentrancyGuard {
     uint256 public holderIndex;
     uint256 public holderWeighted;
     uint256 public holderUnallocated;
+    /// Timestamp of the last buyback crank. Zero before the first crank.
+    uint256 public lastCrankAt;
 
     mapping(address => Holder) public holders;
 
@@ -161,13 +164,24 @@ contract TamtryCoin is ERC20, ReentrancyGuard {
     }
 
     /// Buys with the buyback chest only and burns the coins. No 3% fee.
-    /// Spends `min(maxIn, buybackOwed)` in one shot, or reverts.
+    /// Spends `min(maxIn, buybackOwed, 1% of quoteReserve)` in one shot, or reverts.
+    /// At most one crank per `CRANK_INTERVAL_SECS`. The cap keeps the price move
+    /// of one crank below the round-trip trade fee, so an atomic buy-crank-sell
+    /// sandwich loses money, and the interval stops many capped cranks from
+    /// being chained in one transaction or one block.
     function crankBuyback(uint256 maxIn, uint256 minOut, uint256 deadline) external nonReentrant whenLive {
         if (block.timestamp > deadline) revert DeadlineExpired();
         if (maxIn == 0) revert ZeroAmount();
         if (coinReserve == 0 || quoteReserve == 0) revert EmptyReserve();
+        if (lastCrankAt != 0 && block.timestamp < lastCrankAt + TamtryMath.CRANK_INTERVAL_SECS) {
+            revert CrankTooSoon();
+        }
         uint256 quoteIn = maxIn < buybackOwed ? maxIn : buybackOwed;
         if (quoteIn == 0) revert NothingOwed();
+        uint256 cap = TamtryMath.crankCap(quoteReserve);
+        if (quoteIn > cap) quoteIn = cap;
+        if (quoteIn == 0) revert ZeroAmount();
+        lastCrankAt = block.timestamp;
         uint256 protocolBefore = protocolOwed;
         uint256 creatorBefore = creatorOwed;
         uint256 holderBefore = holderOwed;
