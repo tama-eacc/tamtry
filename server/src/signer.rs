@@ -146,7 +146,7 @@ impl RemoteSigner {
         timeout: Duration,
         solana_chain_id: &str,
     ) -> Result<Self, AuthError> {
-        let url = HttpUrl::parse(url).ok_or(AuthError::SignerUnavailable)?;
+        let url = HttpUrl::parse_loopback(url).ok_or(AuthError::SignerUnavailable)?;
         if timeout.as_millis() == 0 || !is_solana_chain_id(solana_chain_id) {
             return Err(AuthError::SignerUnavailable);
         }
@@ -313,6 +313,24 @@ impl HttpUrl {
             path,
         })
     }
+
+    /// The signer client speaks plain HTTP and sends the bearer in a header,
+    /// so it may only talk to this machine. A remote signer must sit behind a
+    /// local TLS tunnel or proxy. `https://` is refused because this client
+    /// has no TLS.
+    pub(crate) fn parse_loopback(raw: &str) -> Option<Self> {
+        let url = Self::parse(raw)?;
+        let host = url.host.as_str();
+        let loopback =
+            host == "127.0.0.1" || host == "::1" || host.eq_ignore_ascii_case("localhost");
+        loopback.then_some(url)
+    }
+}
+
+/// True when `raw` is an allowed signer URL: `http://` to 127.0.0.1, `[::1]`
+/// or `localhost`, with an explicit port.
+pub fn signer_url_allowed(raw: &str) -> bool {
+    HttpUrl::parse_loopback(raw.trim()).is_some()
 }
 
 pub(crate) fn http_post(
@@ -328,7 +346,11 @@ pub(crate) fn http_post(
     let mut addrs = addr
         .to_socket_addrs()
         .map_err(|_| AuthError::SignerUnavailable)?;
+    // `localhost` is resolved by the OS. Refuse it unless it really is loopback.
     let socket = addrs.next().ok_or(AuthError::SignerUnavailable)?;
+    if !socket.ip().is_loopback() {
+        return Err(AuthError::SignerUnavailable);
+    }
     let mut stream =
         TcpStream::connect_timeout(&socket, timeout).map_err(|_| AuthError::SignerUnavailable)?;
     stream
@@ -413,5 +435,56 @@ mod tests {
         assert!(HttpUrl::parse("http://user:pass@127.0.0.1:9/sign").is_none());
         assert!(HttpUrl::parse("http://127.0.0.1/sign").is_none());
         assert!(HttpUrl::parse("file:///tmp/key").is_none());
+    }
+
+    #[test]
+    fn signer_url_must_be_loopback_http() {
+        for ok in [
+            "http://127.0.0.1:9/sign",
+            "http://[::1]:9/sign",
+            "http://localhost:9/sign",
+            "http://LOCALHOST:9/sign",
+            " http://127.0.0.1:9/sign ",
+        ] {
+            assert!(signer_url_allowed(ok), "{ok}");
+        }
+        for bad in [
+            "http://10.0.0.5:9/sign",
+            "http://192.168.1.2:9/sign",
+            "http://signer.example.invalid:9/sign",
+            "http://127.0.0.2:9/sign",
+            "http://127.0.0.1.example.invalid:9/sign",
+            "http://localhost.example.invalid:9/sign",
+            "http://0.0.0.0:9/sign",
+            "http://[::]:9/sign",
+            "https://127.0.0.1:9/sign",
+            "https://signer.example.invalid/sign",
+            "http://127.0.0.1/sign",
+            "http://user@127.0.0.1:9/sign",
+            "",
+        ] {
+            assert!(!signer_url_allowed(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn remote_signers_refuse_a_non_loopback_url() {
+        let bearer = || SecretString::new("t".repeat(40)).unwrap();
+        assert!(RemoteSigner::connect(
+            "http://10.0.0.5:9/sign",
+            bearer(),
+            [1u8; 32],
+            Duration::from_secs(1),
+            "solana-localnet",
+        )
+        .is_err());
+        assert!(RemoteSigner::connect(
+            "http://127.0.0.1:9/sign",
+            bearer(),
+            [1u8; 32],
+            Duration::from_secs(1),
+            "solana-localnet",
+        )
+        .is_ok());
     }
 }

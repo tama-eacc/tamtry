@@ -156,11 +156,11 @@ Copy `server/config.example.json` to a file **outside the repository** (for exam
 | `bind` | Address to listen on, for example `127.0.0.1:8080`. Plain HTTP. Put a TLS reverse proxy in front and do not expose this port. |
 | `store_path` | JSON file for launch reservations, for example `data/launches.json`. |
 | `issued_nonce_path` | **Pre-created** empty append-only file for authorization nonces, for example `data/issued-nonces.bin`. Must be writable and must differ from `store_path`. Create it with `mkdir -p data && : > data/issued-nonces.bin`. Back it up and never delete it while signing is on. |
-| `signer_url`, `operator_pubkey` | Remote ed25519 signer URL for Solana and its public key (hex). |
+| `signer_url`, `operator_pubkey` | Remote ed25519 signer URL for Solana and its public key (hex). The URL must be `http://` to `127.0.0.1`, `[::1]`, or `localhost` with an explicit port, or the server refuses to start. Reach a signer on another machine through a local TLS tunnel (see `THREAT_MODEL.md`). |
 | `domain`, `uri`, `allowed_origins` | Login domain, URI, and CORS allowlist (no `*`). |
 | `trusted_proxy` | One reverse-proxy IP whose forwarded client address is trusted, or `null`. |
 | `solana` | `{ "cluster", "program", "quotes" }` for the Solana program. |
-| `evm` | Object keyed by decimal chain id (`4663`, `56`, `97`, `8453`, `84532`). Each entry: `name`, `program` (factory address), `quotes` (addresses, or `{address,decimals,symbol}` objects), `operator`, optional `signer_url`. |
+| `evm` | Object keyed by decimal chain id (`4663`, `56`, `97`, `8453`, `84532`). Each entry: `name`, `program` (factory address), `quotes` (addresses, or `{address,decimals,symbol}` objects), `operator`, optional `signer_url` (same loopback-only rule as the Solana `signer_url`). |
 | `limits` | Rate limits, body size, and timeouts. |
 
 One process must not mix mainnet ids (`56`, `8453`, `4663`) with testnet ids (`97`, `84532`), and two chains must not share an operator. Use **a separate config file for testnets**. The server refuses to start on a partial or inconsistent configuration.

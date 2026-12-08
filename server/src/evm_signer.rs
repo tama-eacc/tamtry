@@ -206,7 +206,7 @@ impl EvmRemoteSigner {
         quotes: Vec<[u8; 20]>,
         timeout: Duration,
     ) -> Result<Self, AuthError> {
-        let url = HttpUrl::parse(url).ok_or(AuthError::SignerUnavailable)?;
+        let url = HttpUrl::parse_loopback(url).ok_or(AuthError::SignerUnavailable)?;
         if chain_id == 0 || timeout.as_millis() == 0 || quotes.is_empty() || quotes.len() > 32 {
             return Err(AuthError::SignerUnavailable);
         }

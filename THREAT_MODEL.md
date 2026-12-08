@@ -423,11 +423,16 @@ id in one process is refused.
   the proxy must rate-limit too. This process cannot see a flood the proxy
   has already accepted.
 - Allowed browser origins are an exact list. There is no wildcard.
-- Outbound signer calls are HTTP without credentials in the URL. Put the
-  signer on a private network, or terminate TLS in front of it (for example a
-  local proxy). Do not send the bearer across the public internet in clear
-  text. The URL must be `http://host:port/path` with an explicit port and no
-  userinfo.
+- Outbound signer calls are plain HTTP without credentials in the URL, and
+  the bearer is sent in a header. The server therefore only talks to a signer
+  on this machine: every signer URL (Solana and each EVM chain, from the file
+  or the environment) must be `http://127.0.0.1:port/path`,
+  `http://[::1]:port/path`, or `http://localhost:port/path`, with an explicit
+  port and no userinfo. Any other URL, including `https://` (this client has
+  no TLS), makes startup fail. At connect time the resolved address must also
+  be loopback, so a `localhost` entry that points elsewhere is refused. To use
+  a signer on another machine, run a local TLS client tunnel (for example
+  stunnel or an mTLS sidecar) on loopback and point `signer_url` at it.
 
 ## Logs and responses
 
