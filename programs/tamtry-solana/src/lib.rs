@@ -1,6 +1,7 @@
 #![allow(unexpected_cfgs)]
 
 use anchor_lang::prelude::*;
+use anchor_lang::solana_program::instruction::{AccountMeta, Instruction};
 use anchor_lang::solana_program::program::invoke_signed;
 use anchor_spl::associated_token::AssociatedToken;
 use anchor_spl::token_2022::Token2022;
@@ -19,7 +20,7 @@ mod books;
 mod error;
 mod hook;
 mod rules;
-mod state;
+pub mod state;
 
 use books::{
     apply_buy, apply_claim_creator, apply_claim_holder, apply_crank, apply_sell,
@@ -27,20 +28,35 @@ use books::{
 };
 use error::LaunchError;
 use rules::{
-    anchor_discriminator, authorization_fresh, cooldown_allows, count_instruction, crank_allowed,
+    authorization_fresh, cooldown_allows, count_instruction, crank_allowed,
     prior_ed25519_authorization, single_direct_create, valid_uri, IxHead, COIN_DECIMALS,
     OPERATOR_CHANGE_DELAY_SECS,
 };
 use state::{Config, Cooldown, Holder, Pool, QuoteEntry, UsedNonce};
 
 pub use rules::{
-    base_supply, canonical_message, canonical_name, canonical_ticker, coin_identity,
+    anchor_discriminator, base_supply, canonical_message, canonical_name, canonical_ticker, coin_identity,
     ed25519_authorizes, identity_is_stored_form, CHAIN_ID, COOLDOWN_SECS, DOMAIN,
     MAX_WHOLE_SUPPLY, MESSAGE_VERSION, MIN_WHOLE_SUPPLY,
 };
 pub use tamtry_message::authorization_hash;
 
 declare_id!("CKMBrs9CxEKDFsV5MkwiS3ELFJTEqzZ6bVpyzzEvX9kq");
+
+/// The separate Token-2022 transfer-hook program (`programs/tamtry-hook`).
+/// Every Tamtry mint names it as its hook. It must equal the id declared in
+/// that crate, which checks this at compile time. Replace both together when
+/// you deploy under your own program keypairs.
+pub const HOOK_PROGRAM_ID: Pubkey = pubkey!("HoJ8whWuncvdyQTfJm2ZQymkjhj9tViUDcR1vF4jCF79");
+
+/// Seed of the hook program's signer PDA. Only the hook program can sign for
+/// it, and `hook_transfer` accepts nothing else.
+pub const HOOK_AUTHORITY_SEED: &[u8] = b"hook-authority";
+
+/// The hook program's signer PDA.
+pub fn hook_authority_address() -> Pubkey {
+    Pubkey::find_program_address(&[HOOK_AUTHORITY_SEED], &HOOK_PROGRAM_ID).0
+}
 
 const ED25519_ID: Pubkey = pubkey!("Ed25519SigVerify111111111111111111111111111");
 
@@ -214,10 +230,7 @@ pub mod tamtry_solana {
             LaunchError::BadAuthorization
         );
 
-        {
-            let mut extra = ctx.accounts.extra_metas.try_borrow_mut_data()?;
-            hook::write_extra_metas(&mut extra)?;
-        }
+        init_hook_metas(&ctx)?;
         lock_mint_metadata(&ctx, &name, &ticker, &args.uri)?;
 
         let bump = ctx.accounts.config.bump;
@@ -678,13 +691,23 @@ pub mod tamtry_solana {
         }
     }
 
-    /// Token-2022 calls this while a coin moves. It is not an Anchor instruction.
-    pub fn transfer_hook<'info>(
-        program_id: &Pubkey,
-        accounts: &'info [AccountInfo<'info>],
-        data: &[u8],
-    ) -> Result<()> {
-        hook::process(program_id, accounts, data)
+    /// Holder bookkeeping for a coin transfer. Only the separate hook
+    /// program calls this, from inside Token-2022's transfer, and it signs
+    /// with its `hook-authority` PDA. `hook::process` re-checks every account
+    /// itself, including that Token-2022 is mid-transfer on both sides.
+    pub fn hook_transfer(ctx: Context<HookTransfer>, amount: u64) -> Result<()> {
+        let accounts = &ctx.accounts;
+        hook::process(
+            &accounts.source.to_account_info(),
+            &accounts.mint.to_account_info(),
+            &accounts.destination.to_account_info(),
+            &accounts.owner.to_account_info(),
+            &accounts.source_holder.to_account_info(),
+            &accounts.dest_holder.to_account_info(),
+            &accounts.pool.to_account_info(),
+            &accounts.system_program.to_account_info(),
+            amount,
+        )
     }
 }
 
@@ -806,8 +829,8 @@ pub struct CreateCoin<'info> {
     )]
     pub quote_entry: Account<'info, QuoteEntry>,
     pub quote_mint: InterfaceAccount<'info, Mint>,
-    /// CHECK: This program. The mint freezes its transfer hook to this address.
-    #[account(executable, address = crate::ID)]
+    /// CHECK: The separate hook program. The mint freezes its transfer hook to this address.
+    #[account(executable, address = HOOK_PROGRAM_ID)]
     pub hook_program: UncheckedAccount<'info>,
     #[account(
         init,
@@ -820,13 +843,13 @@ pub struct CreateCoin<'info> {
         extensions::metadata_pointer::metadata_address = mint
     )]
     pub mint: InterfaceAccount<'info, Mint>,
-    /// CHECK: Extra-account-metas PDA. The hook writes the list once. No Anchor discriminator.
+    /// CHECK: Extra-account-metas PDA of the hook program. The hook program
+    /// creates and writes it once, in the CPI from `create_coin`.
     #[account(
-        init,
-        payer = creator,
-        space = hook::extra_metas_space(),
+        mut,
         seeds = [hook::EXTRA_METAS_SEED, mint.key().as_ref()],
-        bump
+        bump,
+        seeds::program = HOOK_PROGRAM_ID
     )]
     pub extra_metas: UncheckedAccount<'info>,
     #[account(
@@ -1016,7 +1039,7 @@ fn transfer_coin<'info>(
     spl_transfer_hook_interface::onchain::add_extra_accounts_for_execute_cpi(
         &mut ix,
         &mut infos,
-        &crate::ID,
+        &HOOK_PROGRAM_ID,
         source.clone(),
         mint.clone(),
         destination.clone(),
@@ -1036,7 +1059,40 @@ fn coin_hook_accounts<'info>(ctx: &Context<Swap<'info>>) -> Vec<AccountInfo<'inf
         ctx.accounts.system_program.to_account_info(),
         ctx.accounts.extra_metas.to_account_info(),
         ctx.accounts.hook_program.to_account_info(),
+        ctx.accounts.hook_authority.to_account_info(),
+        ctx.accounts.tamtry_program.to_account_info(),
     ]
+}
+
+/// Has the hook program create and write this mint's extra-account-metas
+/// list. The config PDA signs, so only `create_coin` can do this.
+fn init_hook_metas(ctx: &Context<CreateCoin>) -> Result<()> {
+    let bump = ctx.accounts.config.bump;
+    let signer: &[&[u8]] = &[b"config", &[bump]];
+    let ix = Instruction {
+        program_id: HOOK_PROGRAM_ID,
+        accounts: vec![
+            AccountMeta::new_readonly(ctx.accounts.config.key(), true),
+            AccountMeta::new(ctx.accounts.creator.key(), true),
+            AccountMeta::new_readonly(ctx.accounts.mint.key(), false),
+            AccountMeta::new(ctx.accounts.extra_metas.key(), false),
+            AccountMeta::new_readonly(ctx.accounts.system_program.key(), false),
+        ],
+        data: anchor_discriminator("initialize_extra_account_metas").to_vec(),
+    };
+    invoke_signed(
+        &ix,
+        &[
+            ctx.accounts.config.to_account_info(),
+            ctx.accounts.creator.to_account_info(),
+            ctx.accounts.mint.to_account_info(),
+            ctx.accounts.extra_metas.to_account_info(),
+            ctx.accounts.system_program.to_account_info(),
+            ctx.accounts.hook_program.to_account_info(),
+        ],
+        &[signer],
+    )
+    .map_err(Into::into)
 }
 
 fn require_backed(pool: &Pool, coin_vault: u64, quote_vault: u64) -> Result<()> {
@@ -1112,16 +1168,24 @@ pub struct Swap<'info> {
         bump
     )]
     pub vault_owner_holder: UncheckedAccount<'info>,
-    /// CHECK: Extra-account-metas list written in create_coin.
+    /// CHECK: Extra-account-metas list the hook program wrote in create_coin.
     #[account(
         seeds = [hook::EXTRA_METAS_SEED, mint.key().as_ref()],
         bump,
-        owner = crate::ID
+        seeds::program = HOOK_PROGRAM_ID,
+        owner = HOOK_PROGRAM_ID
     )]
     pub extra_metas: UncheckedAccount<'info>,
-    /// CHECK: This program, appended by the token program when it runs the hook.
-    #[account(executable, address = crate::ID)]
+    /// CHECK: The separate hook program the token program calls.
+    #[account(executable, address = HOOK_PROGRAM_ID)]
     pub hook_program: UncheckedAccount<'info>,
+    /// CHECK: The hook program's signer PDA, listed in the extra metas.
+    #[account(address = hook_authority_address())]
+    pub hook_authority: UncheckedAccount<'info>,
+    /// CHECK: This program, listed in the extra metas so the hook can derive
+    /// the holder and pool PDAs.
+    #[account(executable, address = crate::ID)]
+    pub tamtry_program: UncheckedAccount<'info>,
     pub token_2022_program: Program<'info, Token2022>,
     pub quote_token_program: Interface<'info, TokenInterface>,
     pub associated_token_program: Program<'info, AssociatedToken>,
@@ -1344,5 +1408,33 @@ pub struct OpenHolder<'info> {
         bump
     )]
     pub holder: UncheckedAccount<'info>,
+    pub system_program: Program<'info, System>,
+}
+
+/// Accounts the hook program forwards from Token-2022's `Execute`.
+#[derive(Accounts)]
+pub struct HookTransfer<'info> {
+    /// The hook program's PDA. Only the hook program can sign for it.
+    #[account(address = hook_authority_address() @ LaunchError::BadHookAccounts)]
+    pub hook_authority: Signer<'info>,
+    /// CHECK: Checked in `hook::process`: a Token-2022 account of `mint` with
+    /// the transfer-hook `transferring` flag set.
+    pub source: UncheckedAccount<'info>,
+    /// CHECK: Checked in `hook::process`: a Token-2022 mint whose hook is `HOOK_PROGRAM_ID`.
+    pub mint: UncheckedAccount<'info>,
+    /// CHECK: Same checks as `source`.
+    pub destination: UncheckedAccount<'info>,
+    /// CHECK: The transfer authority. Never a signer here. It only pays rent
+    /// through `fund_holder`, which then refuses.
+    pub owner: UncheckedAccount<'info>,
+    /// CHECK: Holder PDA of the source owner. Re-derived in `hook::process`.
+    #[account(mut)]
+    pub source_holder: UncheckedAccount<'info>,
+    /// CHECK: Holder PDA of the destination owner. Re-derived in `hook::process`.
+    #[account(mut)]
+    pub dest_holder: UncheckedAccount<'info>,
+    /// CHECK: Pool PDA of `mint`. Re-derived and deserialized in `hook::process`.
+    #[account(mut)]
+    pub pool: UncheckedAccount<'info>,
     pub system_program: Program<'info, System>,
 }

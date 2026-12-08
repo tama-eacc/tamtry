@@ -2417,6 +2417,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "tamtry-hook"
+version = "0.1.0"
+dependencies = [
+ "anchor-lang",
+ "anchor-spl",
+ "sha2 0.10.9",
+ "spl-tlv-account-resolution",
+ "spl-transfer-hook-interface",
+ "tamtry-solana",
+]
+
+[[package]]
 name = "tamtry-launch-auth"
 version = "0.1.0"
 dependencies = [
@@ -2450,7 +2462,6 @@ dependencies = [
  "anchor-spl",
  "sha2 0.10.9",
  "solana-instructions-sysvar",
- "spl-tlv-account-resolution",
  "spl-transfer-hook-interface",
  "tamtry-message",
 ]

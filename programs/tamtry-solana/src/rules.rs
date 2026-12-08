@@ -55,7 +55,8 @@ pub const OPERATOR_CHANGE_DELAY_SECS: i64 = 48 * 3_600;
 #[allow(dead_code)]
 pub const SLICE_INSTRUCTIONS: &[&str] = &["init", "set_quote", "create_coin"];
 
-/// Named instructions. The transfer hook is a fallback, not an entry here.
+/// Named instructions. The Token-2022 transfer hook is a separate program
+/// (`programs/tamtry-hook`); `hook_transfer` is the one instruction it calls.
 /// There is no liquidity withdrawal and no extra mint.
 #[allow(dead_code)]
 pub const PROGRAM_INSTRUCTIONS: &[&str] = &[
@@ -72,6 +73,7 @@ pub const PROGRAM_INSTRUCTIONS: &[&str] = &[
     "rotate_operator",
     "apply_operator",
     "sync_holder",
+    "hook_transfer",
 ];
 
 const _: () = assert!(SPLIT_PROTOCOL + SPLIT_CREATOR + SPLIT_HOLDER + SPLIT_BUYBACK == 100);
