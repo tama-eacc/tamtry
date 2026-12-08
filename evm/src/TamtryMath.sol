@@ -171,6 +171,22 @@ library TamtryMath {
         return nowTs - since;
     }
 
+    /// Hold start after a balance increase: the balance-weighted average of
+    /// the old start and `nowTs`. Elapsed time scales by old/new balance and
+    /// never exceeds the old elapsed time. It rounds up, so a stream of 1-wei
+    /// transfers cannot shave a second off the clock each time.
+    function clockAfterIncrease(uint256 oldBalance, uint256 oldElapsed, uint256 newBalance, uint64 nowTs)
+        internal
+        pure
+        returns (uint64 since, uint256 heldFor)
+    {
+        if (newBalance == 0 || oldBalance == 0 || oldElapsed == 0) return (nowTs, 0);
+        uint256 kept = oldBalance < newBalance ? oldBalance : newBalance;
+        heldFor = Math.mulDiv(kept, oldElapsed, newBalance, Math.Rounding.Ceil);
+        if (heldFor >= nowTs) return (nowTs, 0);
+        since = nowTs - uint64(heldFor);
+    }
+
     function mul512(uint256 a, uint256 b) internal pure returns (uint256 lo, uint256 hi) {
         assembly ("memory-safe") {
             let mm := mulmod(a, b, not(0))

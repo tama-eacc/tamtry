@@ -366,10 +366,17 @@ contract TamtryCoin is ERC20, ReentrancyGuard {
         }
     }
 
+    /// The hold start moves to the balance-weighted average of the old start
+    /// and now. Incoming coins bring zero hold time, so dust barely moves an
+    /// established holder's clock, and a large top-up of an aged dust bag lands
+    /// close to 1x.
     function _checkpointReceive(address account, uint256 amount) private {
         Holder storage h = holders[account];
         _settle(h);
-        _setPosition(h, h.balance + amount, TamtryMath.WEIGHT_ONE_BPS, _now());
+        uint256 newBalance = h.balance + amount;
+        uint256 oldElapsed = h.balance == 0 ? 0 : TamtryMath.elapsed(h.holdSince, block.timestamp);
+        (uint64 since, uint256 heldFor) = TamtryMath.clockAfterIncrease(h.balance, oldElapsed, newBalance, _now());
+        _setPosition(h, newBalance, TamtryMath.holdWeightBps(heldFor), since);
     }
 
     function _update(address from, address to, uint256 value) internal override {
