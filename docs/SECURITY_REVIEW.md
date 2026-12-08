@@ -143,6 +143,9 @@ addresses use the reserved `example.invalid` domain, and commits use a GitHub no
 
 ## Recommendations
 
+The deploy-time steps from this review are collected as a checklist in
+[SECURITY.md](../SECURITY.md#deployment-security-checklist) ("Deployment security checklist").
+
 1. Independent audit of `evm/`, `programs/tamtry-solana/` and `programs/tamtry-hook/` before
    mainnet, including the transfer-hook boundary above.
 2. Put both Solana programs under the same hardware-backed multisig upgrade authority.

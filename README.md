@@ -403,6 +403,7 @@ The off-chain lists only control what the UI and server offer. The contract is t
 * The server must not be reachable from the public internet except through a TLS reverse proxy.
 * Keep the append-only nonce file (`issued_nonce_path`) safe and backed up. The server refuses to start without it.
 * Post-quantum: launch authorizations use ed25519 (Solana) and secp256k1 (EVM) signatures, which a large quantum computer would break. Hashes are fine. See [docs/POST_QUANTUM.md](docs/POST_QUANTUM.md) for the threat model, limits, and migration plan. Tamtry is not "quantum-proof".
+* Deployment checklist: upgrade authorities, hook program ID, deploy order, `init` timing, configuration, compute and the required audit are in [SECURITY.md](SECURITY.md#deployment-security-checklist).
 * Report vulnerabilities privately, see [SECURITY.md](SECURITY.md).
 
 ## License
