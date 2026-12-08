@@ -7,6 +7,8 @@
 //! ```text
 //! cargo-build-sbf --manifest-path programs/tamtry-solana/Cargo.toml \
 //!   --no-default-features --features solana-localnet
+//! cargo-build-sbf --manifest-path programs/tamtry-hook/Cargo.toml \
+//!   --no-default-features --features solana-localnet
 //! cargo-build-sbf --manifest-path tests/create-coin/cpi-probe/Cargo.toml \
 //!   --sbf-out-dir target/fixtures
 //! ```
@@ -41,6 +43,8 @@ use {
 };
 
 const TAMTRY: &str = "CKMBrs9CxEKDFsV5MkwiS3ELFJTEqzZ6bVpyzzEvX9kq";
+/// The separate transfer-hook program. Must match `HOOK_PROGRAM_ID`.
+const HOOK: &str = "HoJ8whWuncvdyQTfJm2ZQymkjhj9tViUDcR1vF4jCF79";
 const TOKEN: &str = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
 const TOKEN_2022: &str = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb";
 const ASSOCIATED_TOKEN: &str = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL";
@@ -156,6 +160,8 @@ fn boot() -> World {
     let associated = id(ASSOCIATED_TOKEN);
     svm.add_program_from_file(tamtry, fixture("deploy/tamtry_solana.so"))
         .expect("tamtry program");
+    svm.add_program_from_file(id(HOOK), fixture("deploy/tamtry_hook.so"))
+        .expect("hook program");
     svm.add_program_from_file(token, fixture("fixtures/spl_token.so"))
         .expect("token program");
     svm.add_program_from_file(token_2022, fixture("fixtures/spl_token_2022.so"))
@@ -402,12 +408,9 @@ fn create_accounts(
         AccountMeta::new_readonly(pda(&tamtry, &[b"config"]), false),
         AccountMeta::new_readonly(pda(&tamtry, &[b"quote", id(WSOL).as_ref()]), false),
         AccountMeta::new_readonly(id(WSOL), false),
-        AccountMeta::new_readonly(tamtry, false),
+        AccountMeta::new_readonly(id(HOOK), false),
         AccountMeta::new(*mint, true),
-        AccountMeta::new(
-            pda(&tamtry, &[b"extra-account-metas", mint.as_ref()]),
-            false,
-        ),
+        AccountMeta::new(extra_metas(mint), false),
         AccountMeta::new(pool, false),
         AccountMeta::new(ata(&pool, &token_2022, mint), false),
         AccountMeta::new(ata(&pool, &token, &id(WSOL)), false),
@@ -423,6 +426,14 @@ fn create_accounts(
         AccountMeta::new_readonly(id(SYSTEM), false),
         AccountMeta::new_readonly(id(INSTRUCTIONS), false),
     ]
+}
+
+fn extra_metas(mint: &Address) -> Address {
+    pda(&id(HOOK), &[b"extra-account-metas", mint.as_ref()])
+}
+
+fn hook_authority() -> Address {
+    pda(&id(HOOK), &[b"hook-authority"])
 }
 
 fn create_instruction(creator: &Address, launch: &Launch) -> Instruction {
@@ -878,47 +889,173 @@ fn pool_coin_reserve_offset() -> usize {
     8 + 5 * 32 + (4 + NAME.len()) + (4 + TICKER.len()) + (4 + URI.len()) + 8
 }
 
-fn patch_u64(data: &mut [u8], at: usize, f: impl FnOnce(u64) -> u64) {
-    let old = u64::from_le_bytes(data[at..at + 8].try_into().unwrap());
-    data[at..at + 8].copy_from_slice(&f(old).to_le_bytes());
+struct PoolView {
+    coin_reserve: u64,
+    quote_reserve: u64,
+    holder_owed: u64,
+    buyback_owed: u64,
+    busy: u8,
 }
 
-/// Give `owner` `amount` coins out of the pool vault and a matching holder
-/// record, as a buy would. `swap` cannot run here: see the note on
-/// `holder_books_follow_transfers_dust_and_burns`.
-fn seed_holder(world: &mut World, mint: &Address, owner: &Keypair, amount: u64) {
-    let tamtry = id(TAMTRY);
-    let pool = pda(&tamtry, &[b"pool", mint.as_ref()]);
+fn pool_view(world: &World, mint: &Address) -> PoolView {
+    let pool = pda(&id(TAMTRY), &[b"pool", mint.as_ref()]);
+    let data = world.svm.get_account(&pool).expect("pool").data;
+    let at = pool_coin_reserve_offset();
+    let word = |offset: usize| u64::from_le_bytes(data[at + offset..at + offset + 8].try_into().unwrap());
+    PoolView {
+        coin_reserve: word(0),
+        quote_reserve: word(8),
+        holder_owed: word(32),
+        buyback_owed: word(40),
+        busy: data[at + 96],
+    }
+}
+
+fn holder_pending(world: &World, mint: &Address, owner: &Address) -> u64 {
+    let holder = pda(&id(TAMTRY), &[b"holder", mint.as_ref(), owner.as_ref()]);
+    let data = world.svm.get_account(&holder).expect("holder record").data;
+    u64::from_le_bytes(data[112..120].try_into().unwrap())
+}
+
+fn wsol_balance(world: &World, owner: &Address) -> u64 {
+    token_amount(
+        world
+            .svm
+            .get_account(&ata(owner, &id(TOKEN), &id(WSOL)))
+            .as_ref()
+            .expect("wsol account"),
+    )
+}
+
+/// A funded wallet with a WSOL account holding `lamports`.
+fn wallet_with_wsol(world: &mut World, lamports: u64) -> Keypair {
+    let wallet = Keypair::new();
+    world.svm.airdrop(&wallet.pubkey(), lamports + 1_000_000_000).unwrap();
+    let account = ata(&wallet.pubkey(), &id(TOKEN), &id(WSOL));
     send_ok(
         world,
-        &[owner],
+        &[&wallet],
         vec![
-            create_coin_ata_ix(&owner.pubkey(), &owner.pubkey(), mint),
-            open_holder_ix(&owner.pubkey(), mint, &owner.pubkey()),
+            Instruction {
+                program_id: id(ASSOCIATED_TOKEN),
+                accounts: vec![
+                    AccountMeta::new(wallet.pubkey(), true),
+                    AccountMeta::new(account, false),
+                    AccountMeta::new_readonly(wallet.pubkey(), false),
+                    AccountMeta::new_readonly(id(WSOL), false),
+                    AccountMeta::new_readonly(id(SYSTEM), false),
+                    AccountMeta::new_readonly(id(TOKEN), false),
+                ],
+                data: vec![1],
+            },
+            system_instruction::transfer(&wallet.pubkey(), &account, lamports),
+            Instruction {
+                program_id: id(TOKEN),
+                accounts: vec![AccountMeta::new(account, false)],
+                data: vec![17],
+            },
         ],
     );
-    let vault = ata(&pool, &id(TOKEN_2022), mint);
-    let mut vault_account = world.svm.get_account(&vault).unwrap();
-    patch_u64(&mut vault_account.data, 64, |v| v - amount);
-    world.svm.set_account(vault, vault_account).unwrap();
-    let user = ata(&owner.pubkey(), &id(TOKEN_2022), mint);
-    let mut user_account = world.svm.get_account(&user).unwrap();
-    patch_u64(&mut user_account.data, 64, |v| v + amount);
-    world.svm.set_account(user, user_account).unwrap();
-    let mut pool_account = world.svm.get_account(&pool).unwrap();
-    let reserve = pool_coin_reserve_offset();
-    patch_u64(&mut pool_account.data, reserve, |v| v - amount);
-    let weighted = reserve + 6 * 8 + 16;
-    let old = u128::from_le_bytes(pool_account.data[weighted..weighted + 16].try_into().unwrap());
-    let new = old + u128::from(amount) * 10_000;
-    pool_account.data[weighted..weighted + 16].copy_from_slice(&new.to_le_bytes());
-    world.svm.set_account(pool, pool_account).unwrap();
-    let holder = pda(&tamtry, &[b"holder", mint.as_ref(), owner.pubkey().as_ref()]);
-    let mut holder_account = world.svm.get_account(&holder).unwrap();
-    patch_u64(&mut holder_account.data, 72, |_| amount);
-    patch_u64(&mut holder_account.data, 80, |_| 10_000);
-    patch_u64(&mut holder_account.data, 88, |_| NOW as u64);
-    world.svm.set_account(holder, holder_account).unwrap();
+    wallet
+}
+
+fn try_send(world: &mut World, signers: &[&Keypair], ixs: Vec<Instruction>) -> Result<(), String> {
+    world.svm.expire_blockhash();
+    let mut all = vec![ComputeBudgetInstruction::set_compute_unit_limit(1_400_000)];
+    all.extend(ixs);
+    let payer = signers[0].pubkey();
+    let tx = Transaction::new(signers, Message::new(&all, Some(&payer)), world.svm.latest_blockhash());
+    world
+        .svm
+        .send_transaction(tx)
+        .map(|_| ())
+        .map_err(|err| format!("{:?}\n{}", err.err, err.meta.logs.join("\n")))
+}
+
+/// `swap`. `buy` spends `amount_in` WSOL atoms; a sell spends coin atoms.
+fn swap_ix(user: &Address, mint: &Address, buy: bool, amount_in: u64, min_out: u64) -> Instruction {
+    let tamtry = id(TAMTRY);
+    let token = id(TOKEN);
+    let token_2022 = id(TOKEN_2022);
+    let pool = pda(&tamtry, &[b"pool", mint.as_ref()]);
+    let mut data = disc("swap").to_vec();
+    data.push(if buy { 0 } else { 1 });
+    data.extend_from_slice(&amount_in.to_le_bytes());
+    data.extend_from_slice(&min_out.to_le_bytes());
+    Instruction {
+        program_id: tamtry,
+        accounts: vec![
+            AccountMeta::new(*user, true),
+            AccountMeta::new(pool, false),
+            AccountMeta::new_readonly(*mint, false),
+            AccountMeta::new_readonly(id(WSOL), false),
+            AccountMeta::new(ata(&pool, &token_2022, mint), false),
+            AccountMeta::new(ata(&pool, &token, &id(WSOL)), false),
+            AccountMeta::new(ata(user, &token_2022, mint), false),
+            AccountMeta::new(ata(user, &token, &id(WSOL)), false),
+            AccountMeta::new(pda(&tamtry, &[b"holder", mint.as_ref(), user.as_ref()]), false),
+            AccountMeta::new(pda(&tamtry, &[b"holder", mint.as_ref(), pool.as_ref()]), false),
+            AccountMeta::new_readonly(extra_metas(mint), false),
+            AccountMeta::new_readonly(id(HOOK), false),
+            AccountMeta::new_readonly(hook_authority(), false),
+            AccountMeta::new_readonly(tamtry, false),
+            AccountMeta::new_readonly(token_2022, false),
+            AccountMeta::new_readonly(token, false),
+            AccountMeta::new_readonly(id(ASSOCIATED_TOKEN), false),
+            AccountMeta::new_readonly(id(SYSTEM), false),
+        ],
+        data,
+    }
+}
+
+fn claim_holder_ix(user: &Address, mint: &Address) -> Instruction {
+    let tamtry = id(TAMTRY);
+    let token = id(TOKEN);
+    let token_2022 = id(TOKEN_2022);
+    let pool = pda(&tamtry, &[b"pool", mint.as_ref()]);
+    Instruction {
+        program_id: tamtry,
+        accounts: vec![
+            AccountMeta::new(*user, true),
+            AccountMeta::new(pool, false),
+            AccountMeta::new_readonly(*mint, false),
+            AccountMeta::new_readonly(id(WSOL), false),
+            AccountMeta::new_readonly(ata(&pool, &token_2022, mint), false),
+            AccountMeta::new(ata(&pool, &token, &id(WSOL)), false),
+            AccountMeta::new_readonly(ata(user, &token_2022, mint), false),
+            AccountMeta::new(ata(user, &token, &id(WSOL)), false),
+            AccountMeta::new(pda(&tamtry, &[b"holder", mint.as_ref(), user.as_ref()]), false),
+            AccountMeta::new_readonly(token_2022, false),
+            AccountMeta::new_readonly(token, false),
+            AccountMeta::new_readonly(id(ASSOCIATED_TOKEN), false),
+            AccountMeta::new_readonly(id(SYSTEM), false),
+        ],
+        data: disc("claim_holder").to_vec(),
+    }
+}
+
+fn crank_ix(cranker: &Address, mint: &Address, max_in: u64) -> Instruction {
+    let tamtry = id(TAMTRY);
+    let token = id(TOKEN);
+    let token_2022 = id(TOKEN_2022);
+    let pool = pda(&tamtry, &[b"pool", mint.as_ref()]);
+    let mut data = disc("crank_buyback").to_vec();
+    data.extend_from_slice(&max_in.to_le_bytes());
+    data.extend_from_slice(&1u64.to_le_bytes());
+    Instruction {
+        program_id: tamtry,
+        accounts: vec![
+            AccountMeta::new_readonly(*cranker, true),
+            AccountMeta::new(pool, false),
+            AccountMeta::new(*mint, false),
+            AccountMeta::new_readonly(id(WSOL), false),
+            AccountMeta::new(ata(&pool, &token_2022, mint), false),
+            AccountMeta::new(ata(&pool, &token, &id(WSOL)), false),
+            AccountMeta::new_readonly(token_2022, false),
+            AccountMeta::new_readonly(token, false),
+        ],
+        data,
+    }
 }
 
 fn open_holder_ix(payer: &Address, mint: &Address, owner: &Address) -> Instruction {
@@ -953,27 +1090,39 @@ fn create_coin_ata_ix(payer: &Address, owner: &Address, mint: &Address) -> Instr
     }
 }
 
-/// Token-2022 `transfer_checked` with the accounts the Tamtry hook needs.
-fn coin_transfer_ix(from_owner: &Address, to_owner: &Address, mint: &Address, amount: u64) -> Instruction {
+/// Accounts 5..=10 of the hook's `Execute`, as its extra-account-metas list
+/// resolves them for a transfer between the two owners' associated accounts.
+fn hook_extra_accounts(from_owner: &Address, to_owner: &Address, mint: &Address) -> Vec<AccountMeta> {
     let tamtry = id(TAMTRY);
+    vec![
+        AccountMeta::new_readonly(tamtry, false),
+        AccountMeta::new(pda(&tamtry, &[b"holder", mint.as_ref(), from_owner.as_ref()]), false),
+        AccountMeta::new(pda(&tamtry, &[b"holder", mint.as_ref(), to_owner.as_ref()]), false),
+        AccountMeta::new(pda(&tamtry, &[b"pool", mint.as_ref()]), false),
+        AccountMeta::new_readonly(hook_authority(), false),
+        AccountMeta::new_readonly(id(SYSTEM), false),
+    ]
+}
+
+/// Token-2022 `transfer_checked` between associated accounts, with the
+/// accounts the hook's extra-account-metas list names.
+fn coin_transfer_ix(from_owner: &Address, to_owner: &Address, mint: &Address, amount: u64) -> Instruction {
     let token_2022 = id(TOKEN_2022);
     let mut data = vec![12u8];
     data.extend_from_slice(&amount.to_le_bytes());
     data.push(6);
+    let mut accounts = vec![
+        AccountMeta::new(ata(from_owner, &token_2022, mint), false),
+        AccountMeta::new_readonly(*mint, false),
+        AccountMeta::new(ata(to_owner, &token_2022, mint), false),
+        AccountMeta::new_readonly(*from_owner, true),
+        AccountMeta::new_readonly(extra_metas(mint), false),
+    ];
+    accounts.extend(hook_extra_accounts(from_owner, to_owner, mint));
+    accounts.push(AccountMeta::new_readonly(id(HOOK), false));
     Instruction {
         program_id: token_2022,
-        accounts: vec![
-            AccountMeta::new(ata(from_owner, &token_2022, mint), false),
-            AccountMeta::new_readonly(*mint, false),
-            AccountMeta::new(ata(to_owner, &token_2022, mint), false),
-            AccountMeta::new_readonly(*from_owner, true),
-            AccountMeta::new_readonly(pda(&tamtry, &[b"extra-account-metas", mint.as_ref()]), false),
-            AccountMeta::new(pda(&tamtry, &[b"holder", mint.as_ref(), from_owner.as_ref()]), false),
-            AccountMeta::new(pda(&tamtry, &[b"holder", mint.as_ref(), to_owner.as_ref()]), false),
-            AccountMeta::new(pda(&tamtry, &[b"pool", mint.as_ref()]), false),
-            AccountMeta::new_readonly(id(SYSTEM), false),
-            AccountMeta::new_readonly(tamtry, false),
-        ],
+        accounts,
         data,
     }
 }
@@ -1009,86 +1158,330 @@ fn sync_holder_ix(mint: &Address, owner: &Address) -> Instruction {
     }
 }
 
-/// Hook transfers, 1-atom dust, a direct burn, and `sync_holder` on the real
-/// Token-2022 program. The holder record must track the coin account.
-///
-/// Coins are seeded by editing accounts because `swap` cannot run: Tamtry is
-/// its own transfer-hook program, and Tamtry -> Token-2022 -> Tamtry is a
-/// re-entrant CPI that the Solana runtime refuses. See SECURITY_REVIEW.md.
+fn assert_books_match(world: &World, mint: &Address, owner: &Address) {
+    assert_eq!(
+        holder_view(world, mint, owner).balance,
+        coin_balance(world, owner, mint),
+        "holder record and associated account differ"
+    );
+}
+
+/// C1: with the hook in its own program, real buys and sells run through
+/// Token-2022 and the hook (Tamtry -> Token-2022 -> hook, no re-entry). Plain
+/// wallet transfers run Token-2022 -> hook -> Tamtry::hook_transfer. The
+/// weighted clock (M4), burn reconciliation (L1), claims and the buyback
+/// crank all work on top.
 #[test]
-fn holder_books_follow_transfers_dust_and_burns() {
+fn swaps_transfers_burns_claims_and_crank_through_the_separate_hook() {
     let mut world = boot();
     let mint = launch_ok_coin(&mut world);
-    let creator = world.creator.insecure_clone();
-    let friend = Keypair::new();
-    world.svm.airdrop(&friend.pubkey(), 1_000_000_000).unwrap();
+    assert_eq!(
+        world.svm.get_account(&extra_metas(&mint)).expect("extra metas").owner,
+        id(HOOK)
+    );
+    let start = pool_view(&world, &mint);
 
-    let bought = 50_000_000_000u64;
-    seed_holder(&mut world, &mint, &creator, bought);
-    assert_eq!(coin_balance(&world, &creator.pubkey(), &mint), bought);
-    let view = holder_view(&world, &mint, &creator.pubkey());
+    // Buy: the swap creates the associated account and the holder record.
+    let alice = wallet_with_wsol(&mut world, 2_000_000);
+    send_ok(&mut world, &[&alice], vec![swap_ix(&alice.pubkey(), &mint, true, 100_000, 1)]);
+    let bought = coin_balance(&world, &alice.pubkey(), &mint);
+    assert!(bought > 0);
+    assert_eq!(wsol_balance(&world, &alice.pubkey()), 2_000_000 - 100_000);
+    let view = holder_view(&world, &mint, &alice.pubkey());
     assert_eq!(view.balance, bought);
     assert_eq!(view.hold_since, NOW);
+    assert_eq!(view.weight_bps, 10_000);
+    let after_buy = pool_view(&world, &mint);
+    assert_eq!(after_buy.busy, 0);
+    assert_eq!(after_buy.coin_reserve, start.coin_reserve - bought);
+    assert!(after_buy.quote_reserve > start.quote_reserve);
+    assert!(after_buy.holder_owed > 0);
 
-    send_ok(
-        &mut world,
-        &[&creator],
-        vec![
-            create_coin_ata_ix(&creator.pubkey(), &friend.pubkey(), &mint),
-            open_holder_ix(&creator.pubkey(), &mint, &friend.pubkey()),
-        ],
-    );
+    let bob = wallet_with_wsol(&mut world, 2_000_000);
+    send_ok(&mut world, &[&bob], vec![swap_ix(&bob.pubkey(), &mint, true, 50_000, 1)]);
+    assert_books_match(&world, &mint, &bob.pubkey());
+
+    // A slippage floor above the output fails, and the books stay as they were.
+    let err = try_send(&mut world, &[&bob], vec![swap_ix(&bob.pubkey(), &mint, true, 10_000, u64::MAX)])
+        .expect_err("slippage");
+    assert!(err.contains("Slippage"), "{err}");
+    assert_books_match(&world, &mint, &bob.pubkey());
+
+    // Plain wallet transfer: Token-2022 -> hook -> Tamtry::hook_transfer.
     let gift = bought / 4;
     send_ok(
         &mut world,
-        &[&creator],
-        vec![coin_transfer_ix(&creator.pubkey(), &friend.pubkey(), &mint, gift)],
+        &[&alice],
+        vec![coin_transfer_ix(&alice.pubkey(), &bob.pubkey(), &mint, gift)],
     );
-    let creator_view = holder_view(&world, &mint, &creator.pubkey());
-    let friend_view = holder_view(&world, &mint, &friend.pubkey());
-    assert_eq!(creator_view.balance, coin_balance(&world, &creator.pubkey(), &mint));
-    assert_eq!(creator_view.hold_since, NOW);
-    assert_eq!(friend_view.balance, gift);
-    assert_eq!(friend_view.balance, coin_balance(&world, &friend.pubkey(), &mint));
+    assert_books_match(&world, &mint, &alice.pubkey());
+    assert_books_match(&world, &mint, &bob.pubkey());
+    assert_eq!(holder_view(&world, &mint, &alice.pubkey()).hold_since, NOW);
+    assert_eq!(pool_view(&world, &mint).busy, 0);
 
-    // M4: 31 days later, 1-atom transfers do not reset the creator's clock.
+    // A recipient with no holder record must open one first: the transfer
+    // authority is not a signer inside the hook, so it cannot pay the rent.
+    let carol = Keypair::new();
+    world.svm.airdrop(&carol.pubkey(), 1_000_000_000).unwrap();
+    send_ok(
+        &mut world,
+        &[&alice],
+        vec![create_coin_ata_ix(&alice.pubkey(), &carol.pubkey(), &mint)],
+    );
+    let err = try_send(
+        &mut world,
+        &[&alice],
+        vec![coin_transfer_ix(&alice.pubkey(), &carol.pubkey(), &mint, 1_000)],
+    )
+    .expect_err("no holder record");
+    assert!(err.contains("HolderRent"), "{err}");
+    send_ok(
+        &mut world,
+        &[&alice],
+        vec![
+            open_holder_ix(&alice.pubkey(), &mint, &carol.pubkey()),
+            coin_transfer_ix(&alice.pubkey(), &carol.pubkey(), &mint, 1_000),
+        ],
+    );
+    assert_books_match(&world, &mint, &carol.pubkey());
+
+    // M4: 31 days later, 1-atom transfers do not reset Alice's clock.
     let later = NOW + 31 * 86_400;
     set_now(&mut world, later);
     for _ in 0..3 {
         send_ok(
             &mut world,
-            &[&friend],
-            vec![coin_transfer_ix(&friend.pubkey(), &creator.pubkey(), &mint, 1)],
+            &[&bob],
+            vec![coin_transfer_ix(&bob.pubkey(), &alice.pubkey(), &mint, 1)],
         );
     }
-    let creator_view = holder_view(&world, &mint, &creator.pubkey());
-    assert_eq!(creator_view.hold_since, NOW);
-    assert_eq!(creator_view.weight_bps, 20_000);
-    assert_eq!(creator_view.balance, coin_balance(&world, &creator.pubkey(), &mint));
+    let view = holder_view(&world, &mint, &alice.pubkey());
+    assert_eq!(view.hold_since, NOW);
+    assert_eq!(view.weight_bps, 20_000);
+    assert_books_match(&world, &mint, &alice.pubkey());
 
     // L1: a direct burn skips the hook. Anyone can reconcile the record.
-    let held = coin_balance(&world, &creator.pubkey(), &mint);
-    let burned = held / 2;
-    send_ok(&mut world, &[&creator], vec![coin_burn_ix(&creator.pubkey(), &mint, burned)]);
-    assert_eq!(holder_view(&world, &mint, &creator.pubkey()).balance, held);
-    send_ok(&mut world, &[&friend], vec![sync_holder_ix(&mint, &creator.pubkey())]);
-    let creator_view = holder_view(&world, &mint, &creator.pubkey());
-    assert_eq!(creator_view.balance, held - burned);
-    assert_eq!(creator_view.hold_since, NOW);
+    let held = coin_balance(&world, &alice.pubkey(), &mint);
+    send_ok(&mut world, &[&alice], vec![coin_burn_ix(&alice.pubkey(), &mint, held / 10)]);
+    assert_eq!(holder_view(&world, &mint, &alice.pubkey()).balance, held);
+    send_ok(&mut world, &[&bob], vec![sync_holder_ix(&mint, &alice.pubkey())]);
+    assert_books_match(&world, &mint, &alice.pubkey());
+    assert_eq!(holder_view(&world, &mint, &alice.pubkey()).hold_since, NOW);
 
-    // Burn again, then transfer: the hook reconciles the stale sender first.
-    send_ok(&mut world, &[&creator], vec![coin_burn_ix(&creator.pubkey(), &mint, 10)]);
+    // Burn again, then sell: the swap reconciles the stale record first.
+    send_ok(&mut world, &[&alice], vec![coin_burn_ix(&alice.pubkey(), &mint, 7)]);
+    let coins = coin_balance(&world, &alice.pubkey(), &mint);
+    let wsol_before = wsol_balance(&world, &alice.pubkey());
+    let before_sell = pool_view(&world, &mint);
     send_ok(
         &mut world,
-        &[&creator],
-        vec![coin_transfer_ix(&creator.pubkey(), &friend.pubkey(), &mint, 5)],
+        &[&alice],
+        vec![swap_ix(&alice.pubkey(), &mint, false, coins / 2, 1)],
     );
-    assert_eq!(
-        holder_view(&world, &mint, &creator.pubkey()).balance,
-        coin_balance(&world, &creator.pubkey(), &mint)
+    assert_eq!(coin_balance(&world, &alice.pubkey(), &mint), coins - coins / 2);
+    assert_books_match(&world, &mint, &alice.pubkey());
+    assert!(wsol_balance(&world, &alice.pubkey()) > wsol_before);
+    let after_sell = pool_view(&world, &mint);
+    assert_eq!(after_sell.coin_reserve, before_sell.coin_reserve + coins / 2);
+    assert_eq!(after_sell.busy, 0);
+    // Selling is a decrease: it never moves the clock.
+    assert_eq!(holder_view(&world, &mint, &alice.pubkey()).hold_since, NOW);
+
+    // Holder rewards from the fees can be claimed.
+    let pending_before = holder_pending(&world, &mint, &alice.pubkey());
+    let wsol_before = wsol_balance(&world, &alice.pubkey());
+    send_ok(&mut world, &[&alice], vec![claim_holder_ix(&alice.pubkey(), &mint)]);
+    let paid = wsol_balance(&world, &alice.pubkey()) - wsol_before;
+    assert!(paid > 0, "pending before claim was {pending_before}");
+    assert_eq!(holder_pending(&world, &mint, &alice.pubkey()), 0);
+
+    // Buyback crank: spends the buyback chest and burns the coins it buys.
+    let before_crank = pool_view(&world, &mint);
+    assert!(before_crank.buyback_owed > 0);
+    let cranker = Keypair::new();
+    world.svm.airdrop(&cranker.pubkey(), 1_000_000_000).unwrap();
+    send_ok(&mut world, &[&cranker], vec![crank_ix(&cranker.pubkey(), &mint, u64::MAX)]);
+    let after_crank = pool_view(&world, &mint);
+    assert!(after_crank.buyback_owed < before_crank.buyback_owed);
+    assert!(after_crank.coin_reserve < before_crank.coin_reserve);
+    let err = try_send(&mut world, &[&cranker], vec![crank_ix(&cranker.pubkey(), &mint, u64::MAX)])
+        .expect_err("second crank inside 600 s");
+    assert!(err.contains("CrankTooSoon"), "{err}");
+
+    // Every record still mirrors its account after all of the above.
+    for owner in [alice.pubkey(), bob.pubkey(), carol.pubkey()] {
+        assert_books_match(&world, &mint, &owner);
+    }
+}
+
+fn execute_data(amount: u64) -> Vec<u8> {
+    let hash = Sha256::digest(b"spl-transfer-hook-interface:execute");
+    let mut data = hash[..8].to_vec();
+    data.extend_from_slice(&amount.to_le_bytes());
+    data
+}
+
+fn hook_execute_ix(from_owner: &Address, to_owner: &Address, mint: &Address, amount: u64) -> Instruction {
+    let token_2022 = id(TOKEN_2022);
+    let mut accounts = vec![
+        AccountMeta::new_readonly(ata(from_owner, &token_2022, mint), false),
+        AccountMeta::new_readonly(*mint, false),
+        AccountMeta::new_readonly(ata(to_owner, &token_2022, mint), false),
+        AccountMeta::new_readonly(*from_owner, false),
+        AccountMeta::new_readonly(extra_metas(mint), false),
+    ];
+    accounts.extend(hook_extra_accounts(from_owner, to_owner, mint));
+    Instruction {
+        program_id: id(HOOK),
+        accounts,
+        data: execute_data(amount),
+    }
+}
+
+fn hook_transfer_ix(signer: &Address, from_owner: &Address, to_owner: &Address, mint: &Address, amount: u64, signs: bool) -> Instruction {
+    let tamtry = id(TAMTRY);
+    let token_2022 = id(TOKEN_2022);
+    let mut data = disc("hook_transfer").to_vec();
+    data.extend_from_slice(&amount.to_le_bytes());
+    Instruction {
+        program_id: tamtry,
+        accounts: vec![
+            AccountMeta::new_readonly(*signer, signs),
+            AccountMeta::new_readonly(ata(from_owner, &token_2022, mint), false),
+            AccountMeta::new_readonly(*mint, false),
+            AccountMeta::new_readonly(ata(to_owner, &token_2022, mint), false),
+            AccountMeta::new_readonly(*from_owner, false),
+            AccountMeta::new(pda(&tamtry, &[b"holder", mint.as_ref(), from_owner.as_ref()]), false),
+            AccountMeta::new(pda(&tamtry, &[b"holder", mint.as_ref(), to_owner.as_ref()]), false),
+            AccountMeta::new(pda(&tamtry, &[b"pool", mint.as_ref()]), false),
+            AccountMeta::new_readonly(id(SYSTEM), false),
+        ],
+        data,
+    }
+}
+
+fn snapshot(world: &World, mint: &Address, owners: &[Address]) -> Vec<Vec<u8>> {
+    let tamtry = id(TAMTRY);
+    let mut out = vec![world.svm.get_account(&pda(&tamtry, &[b"pool", mint.as_ref()])).unwrap().data];
+    for owner in owners {
+        out.push(
+            world
+                .svm
+                .get_account(&pda(&tamtry, &[b"holder", mint.as_ref(), owner.as_ref()]))
+                .unwrap()
+                .data,
+        );
+    }
+    out
+}
+
+/// Nobody but Token-2022, mid-transfer, can drive the holder books: not a
+/// direct `Execute` on the hook, not one through another program, not a
+/// direct or forged `hook_transfer`, and not a forged extra-metas list.
+#[test]
+fn hook_refuses_direct_and_spoofed_calls() {
+    let mut world = boot();
+    let mint = launch_ok_coin(&mut world);
+    let alice = wallet_with_wsol(&mut world, 2_000_000);
+    send_ok(&mut world, &[&alice], vec![swap_ix(&alice.pubkey(), &mint, true, 100_000, 1)]);
+    let mallory = wallet_with_wsol(&mut world, 2_000_000);
+    send_ok(&mut world, &[&mallory], vec![swap_ix(&mallory.pubkey(), &mint, true, 1_000, 1)]);
+    let owners = [alice.pubkey(), mallory.pubkey()];
+    let before = snapshot(&world, &mint, &owners);
+    let big = coin_balance(&world, &alice.pubkey(), &mint);
+
+    // 1. Execute called directly: the token accounts are not mid-transfer.
+    let err = try_send(
+        &mut world,
+        &[&mallory],
+        vec![hook_execute_ix(&alice.pubkey(), &mallory.pubkey(), &mint, big)],
+    )
+    .expect_err("direct execute");
+    assert!(err.contains("NotTransferring"), "{err}");
+
+    // 2. The same, through another program.
+    let mut probe_accounts = vec![AccountMeta::new_readonly(id(HOOK), false)];
+    let direct = hook_execute_ix(&alice.pubkey(), &mallory.pubkey(), &mint, big);
+    probe_accounts.extend(direct.accounts.clone());
+    let probe = world.probe;
+    let err = try_send(
+        &mut world,
+        &[&mallory],
+        vec![Instruction {
+            program_id: probe,
+            accounts: probe_accounts,
+            data: direct.data,
+        }],
+    )
+    .expect_err("execute through a CPI");
+    assert!(err.contains("NotTransferring"), "{err}");
+
+    // 3. hook_transfer called directly with a forged signer.
+    let err = try_send(
+        &mut world,
+        &[&mallory],
+        vec![hook_transfer_ix(&mallory.pubkey(), &alice.pubkey(), &mallory.pubkey(), &mint, big, true)],
+    )
+    .expect_err("forged hook authority");
+    assert!(err.contains("BadHookAccounts") || err.contains("ConstraintAddress"), "{err}");
+
+    // 4. hook_transfer naming the real hook PDA, which nobody else can sign for.
+    let err = try_send(
+        &mut world,
+        &[&mallory],
+        vec![hook_transfer_ix(&hook_authority(), &alice.pubkey(), &mallory.pubkey(), &mint, big, false)],
+    )
+    .expect_err("unsigned hook authority");
+    assert!(err.contains("AccountNotSigner") || err.contains("3010"), "{err}");
+
+    // 5. Only Tamtry's create_coin can write an extra-metas list.
+    let fake_mint = Keypair::new();
+    let err = try_send(
+        &mut world,
+        &[&mallory],
+        vec![Instruction {
+            program_id: id(HOOK),
+            accounts: vec![
+                AccountMeta::new_readonly(mallory.pubkey(), true),
+                AccountMeta::new(mallory.pubkey(), true),
+                AccountMeta::new_readonly(fake_mint.pubkey(), false),
+                AccountMeta::new(extra_metas(&fake_mint.pubkey()), false),
+                AccountMeta::new_readonly(id(SYSTEM), false),
+            ],
+            data: disc("initialize_extra_account_metas").to_vec(),
+        }],
+    )
+    .expect_err("init by a stranger");
+    assert!(err.contains("NotTamtry"), "{err}");
+
+    // 6. A transfer that leaves out the hook's accounts cannot run at all.
+    let token_2022 = id(TOKEN_2022);
+    let mut data = vec![12u8];
+    data.extend_from_slice(&1u64.to_le_bytes());
+    data.push(6);
+    let bare = Instruction {
+        program_id: token_2022,
+        accounts: vec![
+            AccountMeta::new(ata(&mallory.pubkey(), &token_2022, &mint), false),
+            AccountMeta::new_readonly(mint, false),
+            AccountMeta::new(ata(&alice.pubkey(), &token_2022, &mint), false),
+            AccountMeta::new_readonly(mallory.pubkey(), true),
+        ],
+        data,
+    };
+    assert!(try_send(&mut world, &[&mallory], vec![bare]).is_err());
+
+    // 7. A transfer that swaps in someone else's holder record cannot resolve
+    //    the list, so Token-2022 refuses it before the hook runs.
+    let mut wrong = coin_transfer_ix(&mallory.pubkey(), &alice.pubkey(), &mint, 1);
+    let stranger = Keypair::new().pubkey();
+    wrong.accounts[7] = AccountMeta::new(
+        pda(&id(TAMTRY), &[b"holder", mint.as_ref(), stranger.as_ref()]),
+        false,
     );
-    assert_eq!(
-        holder_view(&world, &mint, &friend.pubkey()).balance,
-        coin_balance(&world, &friend.pubkey(), &mint)
-    );
+    assert!(try_send(&mut world, &[&mallory], vec![wrong]).is_err());
+
+    assert_eq!(snapshot(&world, &mint, &owners), before, "a refused call changed the books");
+    assert_books_match(&world, &mint, &alice.pubkey());
+    assert_books_match(&world, &mint, &mallory.pubkey());
 }
