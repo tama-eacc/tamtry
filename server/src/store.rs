@@ -360,6 +360,8 @@ fn identity_key(name: &str, ticker: &str) -> String {
     format!("{ticker}\n{name}")
 }
 
+const MAX_RATE_KEYS: usize = 8192;
+
 fn hit(
     map: &mut BTreeMap<String, Vec<i64>>,
     key: &str,
@@ -370,8 +372,13 @@ fn hit(
     if limit == 0 || window <= 0 {
         return Err(AuthError::RateLimited);
     }
-    if !map.contains_key(key) && map.len() >= 8192 {
-        return Err(AuthError::RateLimited);
+    if !map.contains_key(key) && map.len() >= MAX_RATE_KEYS {
+        // Drop keys whose hits have all aged out of this window before
+        // refusing a new client, so stale entries cannot keep the map full.
+        map.retain(|_, hits| hits.iter().any(|t| now.saturating_sub(*t) < window));
+        if map.len() >= MAX_RATE_KEYS {
+            return Err(AuthError::RateLimited);
+        }
     }
     let entry = map.entry(key.to_string()).or_default();
     entry.retain(|t| now.saturating_sub(*t) < window);

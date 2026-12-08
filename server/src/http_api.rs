@@ -13,6 +13,7 @@ use std::net::{IpAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
+use std::time::{Duration, Instant};
 
 const MAX_INFLIGHT: usize = 64;
 const MAX_HEADERS: usize = 4096;
@@ -57,7 +58,7 @@ fn handle_stream(mut stream: TcpStream, service: &LaunchService) -> Result<(), (
         .peer_addr()
         .map(|a| a.ip())
         .unwrap_or(IpAddr::from([0, 0, 0, 0]));
-    let response = match read_http(&mut stream, service.body_max()) {
+    let response = match read_http(&mut stream, service.body_max(), timeout) {
         Ok(parts) => handle_request(
             service,
             peer,
@@ -94,13 +95,33 @@ enum ReadFail {
     TooLarge,
 }
 
-fn read_http(stream: &mut TcpStream, body_max: usize) -> Result<Parts, ReadFail> {
+/// Shrinks the socket read timeout to what is left of the whole-request
+/// budget. Without this, a client that sends one byte just inside each read
+/// timeout (slowloris) could hold one of the `MAX_INFLIGHT` slots for
+/// `(MAX_HEADERS + body_max) * timeout`, and 64 such clients would stop the
+/// service.
+fn arm_deadline(stream: &TcpStream, deadline: Instant) -> Result<(), ReadFail> {
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left < Duration::from_millis(1) {
+        return Err(ReadFail::Timeout);
+    }
+    stream.set_read_timeout(Some(left)).map_err(|_| ReadFail::Bad)
+}
+
+/// The whole request (head and body) must arrive within `timeout`.
+fn read_http(
+    stream: &mut TcpStream,
+    body_max: usize,
+    timeout: Duration,
+) -> Result<Parts, ReadFail> {
+    let deadline = Instant::now() + timeout;
     let mut buf = Vec::new();
     let mut tmp = [0u8; 512];
     let header_end = loop {
         if buf.len() > MAX_HEADERS + body_max {
             return Err(ReadFail::TooLarge);
         }
+        arm_deadline(stream, deadline)?;
         match stream.read(&mut tmp) {
             Ok(0) => return Err(ReadFail::Bad),
             Ok(n) => {
@@ -172,13 +193,17 @@ fn read_http(stream: &mut TcpStream, body_max: usize) -> Result<Parts, ReadFail>
         return Err(ReadFail::TooLarge);
     }
     while body.len() < need {
+        arm_deadline(stream, deadline)?;
         match stream.read(&mut tmp) {
             Ok(0) => return Err(ReadFail::Bad),
             Ok(n) => {
                 let take = n.min(need - body.len());
                 body.extend_from_slice(&tmp[..take]);
             }
-            Err(err) if err.kind() == std::io::ErrorKind::TimedOut => {
+            Err(err)
+                if err.kind() == std::io::ErrorKind::TimedOut
+                    || err.kind() == std::io::ErrorKind::WouldBlock =>
+            {
                 return Err(ReadFail::Timeout)
             }
             Err(_) => return Err(ReadFail::Bad),
@@ -660,4 +685,56 @@ fn parse_u64(v: &str) -> Result<u64, ()> {
         return Err(());
     }
     v.parse().map_err(|_| ())
+}
+
+#[cfg(test)]
+mod deadline_tests {
+    use super::{read_http, ReadFail};
+    use std::io::Write;
+    use std::net::{TcpListener, TcpStream};
+    use std::time::{Duration, Instant};
+
+    /// A client that trickles one byte at a time, each well inside the per-read
+    /// timeout, must still be cut off once the whole-request budget is spent.
+    #[test]
+    fn slow_client_is_cut_off_at_the_request_deadline() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = std::thread::spawn(move || {
+            let mut stream = TcpStream::connect(addr).unwrap();
+            for _ in 0..40 {
+                if stream.write_all(b"G").is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        });
+        let (mut server, _) = listener.accept().unwrap();
+        let started = Instant::now();
+        let result = read_http(&mut server, 1024, Duration::from_millis(500));
+        let took = started.elapsed();
+        assert!(matches!(result, Err(ReadFail::Timeout)));
+        assert!(took < Duration::from_millis(1500), "took {took:?}");
+        drop(server);
+        client.join().unwrap();
+    }
+
+    #[test]
+    fn prompt_request_is_read() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = std::thread::spawn(move || {
+            let mut stream = TcpStream::connect(addr).unwrap();
+            stream
+                .write_all(b"POST /v1/challenge HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}")
+                .unwrap();
+        });
+        let (mut server, _) = listener.accept().unwrap();
+        let parts = read_http(&mut server, 1024, Duration::from_secs(2))
+            .unwrap_or_else(|_| panic!("request"));
+        assert_eq!(parts.method, "POST");
+        assert_eq!(parts.path, "/v1/challenge");
+        assert_eq!(parts.body, b"{}");
+        client.join().unwrap();
+    }
 }

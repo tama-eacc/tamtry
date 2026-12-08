@@ -150,6 +150,10 @@ fn civil_from_days(days_since_epoch: i64) -> Option<(i32, u32, u32)> {
     Some((year, u32::try_from(month).ok()?, u32::try_from(day).ok()?))
 }
 
+/// Rate-limit key for a client address. IPv4 is keyed per address. IPv6 is
+/// keyed per /64, because one host usually controls a whole /64 and could
+/// otherwise rotate through addresses to skip the per-client limit and fill
+/// the bounded rate-limit map.
 pub fn ip_key(ip: std::net::IpAddr) -> String {
     match ip {
         std::net::IpAddr::V4(v4) => format!("4:{v4}"),
@@ -157,7 +161,8 @@ pub fn ip_key(ip: std::net::IpAddr) -> String {
             if let Some(v4) = v6.to_ipv4_mapped() {
                 format!("4:{v4}")
             } else {
-                format!("6:{v6}")
+                let s = v6.segments();
+                format!("6:{:x}:{:x}:{:x}:{:x}::/64", s[0], s[1], s[2], s[3])
             }
         }
     }
@@ -187,5 +192,17 @@ mod tests {
         assert!(!token_matches(&expected, "correct-token-valuE"));
         assert!(!token_matches(&expected, ""));
         assert!(!token_matches(&expected, "correct-token-value-extra"));
+    }
+
+    #[test]
+    fn ipv6_clients_share_one_key_per_64() {
+        let a: std::net::IpAddr = "2001:db8:1:2::1".parse().unwrap();
+        let b: std::net::IpAddr = "2001:db8:1:2:ffff:ffff:ffff:ffff".parse().unwrap();
+        let c: std::net::IpAddr = "2001:db8:1:3::1".parse().unwrap();
+        assert_eq!(ip_key(a), ip_key(b));
+        assert_ne!(ip_key(a), ip_key(c));
+        assert_eq!(ip_key(a), "6:2001:db8:1:2::/64");
+        let mapped: std::net::IpAddr = "::ffff:192.0.2.7".parse().unwrap();
+        assert_eq!(ip_key(mapped), "4:192.0.2.7");
     }
 }
