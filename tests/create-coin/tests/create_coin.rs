@@ -49,6 +49,7 @@ const ED25519: &str = "Ed25519SigVerify111111111111111111111111111";
 const COMPUTE_BUDGET: &str = "ComputeBudget111111111111111111111111111111";
 const INSTRUCTIONS: &str = "Sysvar1nstructions1111111111111111111111111";
 const SYSTEM: &str = "11111111111111111111111111111111";
+const BPF_LOADER_UPGRADEABLE: &str = "BPFLoaderUpgradeab1e11111111111111111111111";
 
 const NAME: &str = "doge";
 const TICKER: &str = "DOGE";
@@ -59,6 +60,7 @@ const NOW: i64 = 1_700_000_000;
 
 struct World {
     svm: LiteSVM,
+    multisig: Keypair,
     creator: Keypair,
     operator: SigningKey,
     probe: Address,
@@ -111,6 +113,41 @@ fn wsol_mint_data() -> Vec<u8> {
     data
 }
 
+/// LiteSVM installs programs with no upgrade authority. Write one into the
+/// ProgramData header (u32 tag 3, u64 slot, Option<Pubkey>) so `init` can
+/// check it the way a real upgradeable deployment does.
+fn set_upgrade_authority(svm: &mut LiteSVM, program: &Address, authority: &Address) {
+    let program_data = pda(&id(BPF_LOADER_UPGRADEABLE), &[program.as_ref()]);
+    let mut account = svm.get_account(&program_data).expect("program data");
+    assert_eq!(&account.data[..4], &3u32.to_le_bytes());
+    account.data[12] = 1;
+    account.data[13..45].copy_from_slice(authority.as_ref());
+    svm.set_account(program_data, account).expect("program data");
+}
+
+fn init_instruction(multisig: &Address, authority: &Address, operator: &[u8; 32]) -> Instruction {
+    let tamtry = id(TAMTRY);
+    Instruction {
+        program_id: tamtry,
+        accounts: vec![
+            AccountMeta::new(*multisig, true),
+            AccountMeta::new(pda(&tamtry, &[b"config"]), false),
+            AccountMeta::new_readonly(id(SYSTEM), false),
+            AccountMeta::new_readonly(tamtry, false),
+            AccountMeta::new_readonly(
+                pda(&id(BPF_LOADER_UPGRADEABLE), &[tamtry.as_ref()]),
+                false,
+            ),
+            AccountMeta::new_readonly(*authority, true),
+        ],
+        data: {
+            let mut data = disc("init").to_vec();
+            data.extend_from_slice(operator);
+            data
+        },
+    }
+}
+
 fn boot() -> World {
     let mut svm = LiteSVM::new().with_sigverify(true);
     let tamtry = id(TAMTRY);
@@ -150,22 +187,15 @@ fn boot() -> World {
     .unwrap();
 
     let operator = SigningKey::from_bytes(&[9u8; 32]);
+    set_upgrade_authority(&mut svm, &tamtry, &multisig.pubkey());
     send_legacy(
         &mut svm,
         &[&multisig],
-        vec![Instruction {
-            program_id: tamtry,
-            accounts: vec![
-                AccountMeta::new(multisig.pubkey(), true),
-                AccountMeta::new(pda(&tamtry, &[b"config"]), false),
-                AccountMeta::new_readonly(id(SYSTEM), false),
-            ],
-            data: {
-                let mut data = disc("init").to_vec();
-                data.extend_from_slice(&operator.verifying_key().to_bytes());
-                data
-            },
-        }],
+        vec![init_instruction(
+            &multisig.pubkey(),
+            &multisig.pubkey(),
+            &operator.verifying_key().to_bytes(),
+        )],
     );
 
     let quote = pda(&tamtry, &[b"quote", id(WSOL).as_ref()]);
@@ -244,6 +274,7 @@ fn boot() -> World {
 
     World {
         svm,
+        multisig,
         creator,
         operator,
         probe,
@@ -641,4 +672,154 @@ fn create_coin_on_litesvm() {
     );
     assert_failure(&mut world, replay_tx, "already in use");
     assert!(world.svm.get_account(&replay.mint.pubkey()).is_none());
+}
+
+/// Before the fix, anyone could call `init` first after deploy and install
+/// their own fee multisig and operator. Only the upgrade authority may call it.
+#[test]
+fn init_requires_upgrade_authority() {
+    let mut svm = LiteSVM::new().with_sigverify(true);
+    let tamtry = id(TAMTRY);
+    svm.add_program_from_file(tamtry, fixture("deploy/tamtry_solana.so"))
+        .expect("tamtry program");
+    let deployer = Keypair::new();
+    let attacker = Keypair::new();
+    svm.airdrop(&deployer.pubkey(), 2_000_000_000).unwrap();
+    svm.airdrop(&attacker.pubkey(), 2_000_000_000).unwrap();
+    set_upgrade_authority(&mut svm, &tamtry, &deployer.pubkey());
+    let operator = SigningKey::from_bytes(&[7u8; 32]).verifying_key().to_bytes();
+
+    let hijack = Transaction::new(
+        &[&attacker],
+        Message::new(
+            &[init_instruction(&attacker.pubkey(), &attacker.pubkey(), &operator)],
+            Some(&attacker.pubkey()),
+        ),
+        svm.latest_blockhash(),
+    );
+    assert!(svm.send_transaction(hijack).is_err());
+    let untouched = svm
+        .get_account(&pda(&tamtry, &[b"config"]))
+        .map(|account| account.lamports)
+        .unwrap_or(0);
+    assert_eq!(untouched, 0);
+
+    send_legacy(
+        &mut svm,
+        &[&deployer],
+        vec![init_instruction(&deployer.pubkey(), &deployer.pubkey(), &operator)],
+    );
+    let config = svm
+        .get_account(&pda(&tamtry, &[b"config"]))
+        .expect("config");
+    assert_eq!(&config.data[8..40], deployer.pubkey().as_ref());
+}
+
+fn operator_instruction(name: &str, signer: Option<&Address>, arg: Option<[u8; 32]>) -> Instruction {
+    let tamtry = id(TAMTRY);
+    let mut accounts = Vec::new();
+    if let Some(signer) = signer {
+        accounts.push(AccountMeta::new_readonly(*signer, true));
+    }
+    accounts.push(AccountMeta::new(pda(&tamtry, &[b"config"]), false));
+    let mut data = disc(name).to_vec();
+    if let Some(arg) = arg {
+        data.extend_from_slice(&arg);
+    }
+    Instruction {
+        program_id: tamtry,
+        accounts,
+        data,
+    }
+}
+
+fn try_legacy(world: &mut World, signers: &[&Keypair], ix: Instruction) -> Result<(), String> {
+    world.svm.expire_blockhash();
+    let payer = signers[0].pubkey();
+    let tx = Transaction::new(
+        signers,
+        Message::new(&[ix], Some(&payer)),
+        world.svm.latest_blockhash(),
+    );
+    world
+        .svm
+        .send_transaction(tx)
+        .map(|_| ())
+        .map_err(|err| format!("{:?}\n{}", err.err, err.meta.logs.join("\n")))
+}
+
+fn set_now(world: &mut World, now: i64) {
+    let mut clock = world.svm.get_sysvar::<Clock>();
+    clock.unix_timestamp = now;
+    world.svm.set_sysvar(&clock);
+}
+
+/// A leaked Solana operator key used to be valid forever. The multisig can
+/// now revoke it at once, and a replacement waits 48 hours.
+#[test]
+fn operator_can_be_revoked_and_rotated() {
+    let mut world = boot();
+    let multisig = world.multisig.insecure_clone();
+    let stranger = Keypair::new();
+    world.svm.airdrop(&stranger.pubkey(), 1_000_000_000).unwrap();
+
+    let err = try_legacy(
+        &mut world,
+        &[&stranger],
+        operator_instruction("revoke_operator", Some(&stranger.pubkey()), None),
+    )
+    .expect_err("only the multisig may revoke");
+    assert!(err.contains("ConstraintHasOne") || err.contains("2001"), "{err}");
+
+    try_legacy(
+        &mut world,
+        &[&multisig],
+        operator_instruction("revoke_operator", Some(&multisig.pubkey()), None),
+    )
+    .expect("revoke");
+
+    let revoked = launch_for(&world, NAME, TICKER, NOW + 600);
+    let revoked_tx = compile(
+        &world,
+        create_instructions(&world, &revoked, &revoked.signature),
+        &[&world.creator, &revoked.mint],
+    );
+    assert_failure(&mut world, revoked_tx, "NoOperator");
+
+    let next = SigningKey::from_bytes(&[11u8; 32]);
+    try_legacy(
+        &mut world,
+        &[&multisig],
+        operator_instruction(
+            "rotate_operator",
+            Some(&multisig.pubkey()),
+            Some(next.verifying_key().to_bytes()),
+        ),
+    )
+    .expect("rotate");
+    let early = try_legacy(&mut world, &[&stranger], operator_instruction("apply_operator", None, None))
+        .expect_err("apply before the delay");
+    assert!(early.contains("OperatorTimelock"), "{early}");
+
+    let later = NOW + 48 * 3_600;
+    set_now(&mut world, later);
+    try_legacy(&mut world, &[&stranger], operator_instruction("apply_operator", None, None))
+        .expect("apply after the delay");
+
+    // The old key no longer authorizes. The new one does.
+    let stale = launch_for(&world, NAME, TICKER, later + 600);
+    let stale_tx = compile(
+        &world,
+        create_instructions(&world, &stale, &stale.signature),
+        &[&world.creator, &stale.mint],
+    );
+    assert_failure(&mut world, stale_tx, "BadAuthorization");
+    world.operator = next;
+    let fresh = launch_for(&world, NAME, TICKER, later + 600);
+    let fresh_tx = compile(
+        &world,
+        create_instructions(&world, &fresh, &fresh.signature),
+        &[&world.creator, &fresh.mint],
+    );
+    world.svm.send_transaction(fresh_tx).expect("new operator launches");
 }

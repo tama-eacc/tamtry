@@ -4,6 +4,10 @@ use anchor_lang::prelude::*;
 use anchor_lang::solana_program::program::invoke_signed;
 use anchor_spl::associated_token::AssociatedToken;
 use anchor_spl::token_2022::Token2022;
+use anchor_spl::token_2022::spl_token_2022::extension::{
+    BaseStateWithExtensions, PodStateWithExtensions,
+};
+use anchor_spl::token_2022::spl_token_2022::pod::PodMint;
 use anchor_spl::token_interface::spl_pod::optional_keys::OptionalNonZeroPubkey;
 use anchor_spl::token_interface::{
     burn_checked, mint_to, set_authority, token_metadata_initialize, token_metadata_update_authority,
@@ -23,8 +27,9 @@ use books::{
 };
 use error::LaunchError;
 use rules::{
-    anchor_discriminator, authorization_fresh, cooldown_allows, count_instruction,
+    anchor_discriminator, authorization_fresh, cooldown_allows, count_instruction, crank_allowed,
     prior_ed25519_authorization, single_direct_create, valid_uri, IxHead, COIN_DECIMALS,
+    OPERATOR_CHANGE_DELAY_SECS,
 };
 use state::{Config, Cooldown, Holder, Pool, QuoteEntry, UsedNonce};
 
@@ -50,12 +55,67 @@ pub mod tamtry_solana {
         config.multisig = ctx.accounts.multisig.key();
         config.operator = operator;
         config.bump = ctx.bumps.config;
+        config.pending_operator = Pubkey::default();
+        config.pending_operator_at = 0;
+        Ok(())
+    }
+
+    /// Emergency stop. Clears the operator and any pending proposal at once,
+    /// so a leaked operator key can no longer authorize launches.
+    pub fn revoke_operator(ctx: Context<OperatorAdmin>) -> Result<()> {
+        let config = &mut ctx.accounts.config;
+        require!(config.operator != Pubkey::default(), LaunchError::NoOperator);
+        config.operator = Pubkey::default();
+        config.pending_operator = Pubkey::default();
+        config.pending_operator_at = 0;
+        Ok(())
+    }
+
+    /// Routine rotation. Revokes the current operator in this instruction,
+    /// then proposes `new_operator` on a fresh 48-hour clock. Launches pause
+    /// until `apply_operator`. A previous pending proposal is replaced.
+    pub fn rotate_operator(ctx: Context<OperatorAdmin>, new_operator: Pubkey) -> Result<()> {
+        let now = Clock::get()?.unix_timestamp;
+        let config = &mut ctx.accounts.config;
+        require!(
+            new_operator != Pubkey::default()
+                && new_operator != config.multisig
+                && new_operator != config.operator,
+            LaunchError::BadOperator
+        );
+        config.operator = Pubkey::default();
+        config.pending_operator = new_operator;
+        config.pending_operator_at = now
+            .checked_add(OPERATOR_CHANGE_DELAY_SECS)
+            .ok_or(LaunchError::Overflow)?;
+        Ok(())
+    }
+
+    /// Anyone may install the pending operator once its delay has passed.
+    pub fn apply_operator(ctx: Context<ApplyOperator>) -> Result<()> {
+        let now = Clock::get()?.unix_timestamp;
+        let config = &mut ctx.accounts.config;
+        require!(
+            config.pending_operator != Pubkey::default(),
+            LaunchError::NoOperatorProposal
+        );
+        require!(
+            now >= config.pending_operator_at,
+            LaunchError::OperatorTimelock
+        );
+        config.operator = config.pending_operator;
+        config.pending_operator = Pubkey::default();
+        config.pending_operator_at = 0;
         Ok(())
     }
 
     pub fn set_quote(ctx: Context<SetQuote>, min_deposit: u64, enabled: bool) -> Result<()> {
         if enabled {
             require!(min_deposit > 0, LaunchError::DepositTooSmall);
+            require!(
+                quote_mint_is_plain(&ctx.accounts.quote_mint.to_account_info())?,
+                LaunchError::QuoteNotAllowed
+            );
         }
         let entry = &mut ctx.accounts.quote_entry;
         entry.mint = ctx.accounts.quote_mint.key();
@@ -115,6 +175,12 @@ pub mod tamtry_solana {
         };
         require!(cooldown_allows(last, now), LaunchError::Cooldown);
 
+        // A revoked operator is the all-zero key. Refuse before the ed25519
+        // check so no signature can ever be matched against it.
+        require!(
+            ctx.accounts.config.operator != Pubkey::default(),
+            LaunchError::NoOperator
+        );
         let message = canonical_message(
             &crate::ID.to_bytes(),
             &ctx.accounts.creator.key().to_bytes(),
@@ -169,6 +235,14 @@ pub mod tamtry_solana {
             args.quote_deposit,
             ctx.accounts.quote_mint.decimals,
         )?;
+        // The fresh vault must hold exactly the deposit. A quote mint that
+        // takes a transfer fee would leave the pool short and every later
+        // instruction would fail `require_backed`, locking the deposit.
+        ctx.accounts.quote_vault.reload()?;
+        require!(
+            ctx.accounts.quote_vault.amount == args.quote_deposit,
+            LaunchError::Insolvent
+        );
         mint_to(
             CpiContext::new_with_signer(
                 ctx.accounts.token_2022_program.key(),
@@ -228,6 +302,7 @@ pub mod tamtry_solana {
         pool.created_at = now;
         pool.busy = 0;
         pool.bump = ctx.bumps.pool;
+        pool.last_crank_at = 0;
 
         let cooldown = &mut ctx.accounts.cooldown;
         cooldown.last_launch = now;
@@ -442,9 +517,15 @@ pub mod tamtry_solana {
             ctx.accounts.mint.decimals == COIN_DECIMALS,
             LaunchError::Overflow
         );
+        let now = Clock::get()?.unix_timestamp;
+        require!(
+            crank_allowed(ctx.accounts.pool.last_crank_at, now),
+            LaunchError::CrankTooSoon
+        );
         let mut books = PoolBooks::load(&ctx.accounts.pool);
         let done = apply_crank(&mut books, max_in, min_out).map_err(map_book)?;
         books.store(&mut ctx.accounts.pool);
+        ctx.accounts.pool.last_crank_at = now;
         ctx.accounts.pool.busy = 1;
         ctx.accounts.pool.exit(&crate::ID)?;
         let bump = ctx.accounts.pool.bump;
@@ -577,6 +658,24 @@ pub mod tamtry_solana {
     }
 }
 
+/// A quote mint may be a classic SPL Token mint, or a Token-2022 mint whose
+/// only extensions are metadata. Transfer fees, transfer hooks, permanent
+/// delegates, default-frozen accounts, confidential transfers,
+/// non-transferable mints, pausing, and any extension added later are refused,
+/// because each one can short the vault, move vault funds, or freeze trading.
+fn quote_mint_is_plain(mint_ai: &AccountInfo) -> Result<bool> {
+    if *mint_ai.owner != anchor_spl::token_2022::ID {
+        return Ok(true);
+    }
+    let data = mint_ai.try_borrow_data()?;
+    let state = PodStateWithExtensions::<PodMint>::unpack(&data)
+        .map_err(|_| error!(LaunchError::QuoteNotAllowed))?;
+    let types = state
+        .get_extension_types()
+        .map_err(|_| error!(LaunchError::QuoteNotAllowed))?;
+    Ok(rules::quote_extensions_allowed(&types))
+}
+
 fn load_heads(sysvar: &AccountInfo) -> Result<Vec<([u8; 32], Vec<u8>)>> {
     let mut heads = Vec::new();
     let mut index = 0usize;
@@ -598,6 +697,11 @@ pub struct CreateArgs {
     pub nonce: [u8; 32],
 }
 
+/// `init` is the one instruction that picks the fee multisig and the
+/// operator. Only the program's upgrade authority may call it, so a third
+/// party cannot front-run the deployer between deploy and init and install
+/// its own multisig and operator. The upgrade authority and the multisig may
+/// be the same key.
 #[derive(Accounts)]
 pub struct Init<'info> {
     #[account(mut)]
@@ -611,6 +715,30 @@ pub struct Init<'info> {
     )]
     pub config: Account<'info, Config>,
     pub system_program: Program<'info, System>,
+    #[account(
+        constraint = program.programdata_address()? == Some(program_data.key())
+            @ LaunchError::NotUpgradeAuthority
+    )]
+    pub program: Program<'info, crate::program::TamtrySolana>,
+    #[account(
+        constraint = program_data.upgrade_authority_address == Some(upgrade_authority.key())
+            @ LaunchError::NotUpgradeAuthority
+    )]
+    pub program_data: Account<'info, ProgramData>,
+    pub upgrade_authority: Signer<'info>,
+}
+
+#[derive(Accounts)]
+pub struct OperatorAdmin<'info> {
+    pub multisig: Signer<'info>,
+    #[account(mut, seeds = [b"config"], bump = config.bump, has_one = multisig)]
+    pub config: Account<'info, Config>,
+}
+
+#[derive(Accounts)]
+pub struct ApplyOperator<'info> {
+    #[account(mut, seeds = [b"config"], bump = config.bump)]
+    pub config: Account<'info, Config>,
 }
 
 #[derive(Accounts)]

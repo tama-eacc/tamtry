@@ -4,8 +4,13 @@ use anchor_lang::prelude::*;
 #[derive(InitSpace)]
 pub struct Config {
     pub multisig: Pubkey,
+    /// `Pubkey::default()` while revoked. `create_coin` then refuses every launch.
     pub operator: Pubkey,
     pub bump: u8,
+    /// Proposed replacement operator. `Pubkey::default()` when there is none.
+    pub pending_operator: Pubkey,
+    /// Unix time from which `apply_operator` may install `pending_operator`.
+    pub pending_operator_at: i64,
 }
 
 #[account]
@@ -62,6 +67,9 @@ pub struct Pool {
     /// 1 while a token CPI is in progress. Serialized before the CPI.
     pub busy: u8,
     pub bump: u8,
+    /// Unix time of the last buyback crank. Zero before the first crank.
+    /// Appended last so readers of the older prefix still decode.
+    pub last_crank_at: i64,
 }
 
 #[account]

@@ -3,7 +3,8 @@
 //! invent a second fee or a liquidity withdrawal.
 
 use crate::rules::{
-    buy, clock_after_balance_increase, cp_out, hold_weight_bps, sell, BuyQuote, FeeSplit, SellQuote,
+    buy, clock_after_balance_increase, cp_out, crank_cap, hold_weight_bps, sell, BuyQuote, FeeSplit,
+    SellQuote,
 };
 use crate::state::{Holder, Pool};
 
@@ -415,7 +416,7 @@ pub fn apply_sell(
 }
 
 /// Buy coins with the buyback chest and report how many must be burned.
-/// No 3% fee. Spends `min(max_in, buyback_owed)` or fails. Does not search
+/// No 3% fee. Spends `min(max_in, buyback_owed, 1% of quote_reserve)` or fails. Does not search
 /// for a smaller fill when slippage fails.
 pub fn apply_crank(pool: &mut PoolBooks, max_in: u64, min_out: u64) -> BookResult<CrankQuote> {
     if max_in == 0 {
@@ -427,6 +428,11 @@ pub fn apply_crank(pool: &mut PoolBooks, max_in: u64, min_out: u64) -> BookResul
     let quote_in = max_in.min(pool.buyback_owed);
     if quote_in == 0 {
         return Err(BookError::NothingOwed);
+    }
+    // Cap one crank at 1% of the quote reserve so a sandwich around it loses money.
+    let quote_in = quote_in.min(crank_cap(pool.quote_reserve));
+    if quote_in == 0 {
+        return Err(BookError::ZeroAmount);
     }
     let coin_burned =
         cp_out(pool.coin_reserve, pool.quote_reserve, quote_in).ok_or(BookError::Overflow)?;
@@ -993,6 +999,42 @@ mod tests {
             BookError::NothingOwed
         );
         assert_eq!(apply_crank(&mut pool, 0, 1).unwrap_err(), BookError::ZeroAmount);
+    }
+
+    #[test]
+    fn crank_spends_at_most_one_percent_of_quote_reserve() {
+        let mut pool = PoolBooks::fresh(20_000_000, 1_000_000);
+        pool.buyback_owed = 500_000;
+        let quote_before = pool.quote_reserve;
+        let done = apply_crank(&mut pool, u64::MAX, 1).unwrap();
+        assert_eq!(done.quote_in, quote_before / 100);
+        assert_eq!(pool.buyback_owed, 500_000 - quote_before / 100);
+        assert_eq!(pool.quote_reserve, quote_before + quote_before / 100);
+    }
+
+    #[test]
+    fn crank_below_cap_dust_is_zero_amount() {
+        let mut pool = PoolBooks::fresh(20_000_000, 99);
+        pool.buyback_owed = 50;
+        assert_eq!(apply_crank(&mut pool, 50, 0).unwrap_err(), BookError::ZeroAmount);
+        assert_eq!(pool.buyback_owed, 50);
+    }
+
+    /// Buy, crank, sell in one transaction must lose money once the crank is capped.
+    #[test]
+    fn buy_crank_sell_sandwich_is_not_profitable() {
+        for size in [10_000u64, 1_000_000, 10_000_000, 100_000_000, 1_000_000_000] {
+            let mut pool = PoolBooks::fresh(1_000_000_000_000, 10_000_000);
+            pool.buyback_owed = 50_000_000;
+            let mut attacker = HolderBooks::default();
+            let now = 1_700_000_000i64;
+            let bought = apply_buy(&mut pool, &mut attacker, size, 1, now, 0).unwrap();
+            apply_crank(&mut pool, u64::MAX, 0).unwrap();
+            let held = attacker.balance;
+            let sold = apply_sell(&mut pool, &mut attacker, held, 0, now, held).unwrap();
+            assert_eq!(bought.coin_out, held);
+            assert!(sold.quote_to_user < size, "size {size} profited");
+        }
     }
 
     #[test]

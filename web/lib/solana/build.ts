@@ -405,7 +405,7 @@ export function buildCrankTx(args: {
     minOut: args.minOut,
   });
   return finish(cranker, [computeLimit(400_000), ix], args.tamtryProgram, [
-    `crank_buyback spends min(max in ${args.maxIn.toString()}, chest balance) of the pair asset.`,
+    `crank_buyback spends min(max in ${args.maxIn.toString()}, chest balance, 1% of the pair reserve) of the pair asset. One crank per 600 seconds per pool.`,
     `It must buy at least ${args.minOut.toString()} base units, then burns them. No 3% fee.`,
   ]);
 }
