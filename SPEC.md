@@ -1,6 +1,6 @@
 # Tamtry Launchpad: program specification
 
-Status: accepted. The Solana program slice lives in `programs/tamtry-solana`: swap, transfer hook, and Token-2022 metadata on the mint. Nothing is deployed to mainnet. This specification has not been independently audited.
+Status: accepted. The Solana program slice lives in `programs/tamtry-solana` (swap, holder books, and Token-2022 metadata on the mint) and `programs/tamtry-hook` (the coins' transfer hook). Nothing is deployed to mainnet. This specification has not been independently audited.
 
 This document fixes how the program works. If it conflicts with a later design decision recorded below, the later decision wins.
 
@@ -8,7 +8,7 @@ This document fixes how the program works. If it conflicts with a later design d
 
 Design decisions of 2026-11-13. The four items below override any older sentence in this document that conflicts with them.
 
-* The Token-2022 transfer hook and metadata on the mint are installed in `create_coin`. The hook program is this Tamtry program. The hook authority, metadata-pointer authority, metadata update authority, mint authority, and freeze authority do not exist after that transaction.
+* The Token-2022 transfer hook and metadata on the mint are installed in `create_coin`. The hook program is the separate `tamtry-hook` program (`HOOK_PROGRAM_ID`; changed 2026-12-08, it used to be the Tamtry program itself, which made every swap a re-entrant CPI). The hook authority, metadata-pointer authority, metadata update authority, mint authority, and freeze authority do not exist after that transaction.
 * The remainder of the integer split of the fee goes to the buyback-and-burn share, not to the launchpad. The launchpad, dev, and holder shares never exceed 40% of the fee, at any amount. The four shares always sum exactly to the fee that was taken.
 * The program does not accept gas lamports and does not wrap SOL. Wrapping to WSOL, when used, is a separate earlier transaction by the creator. See the decision of 2026-11-16.
 * The operator key, which signs the cross-chain cooldown message and the proof of a ground `tagc` mint keypair, must be a multisig or a hardware wallet. It is kept separate from any server host.
@@ -187,7 +187,17 @@ The hold clock:
 
 On Solana, a holder record tracks exactly one token account: the owner's associated Token-2022 account for the coin. Coins in any other token account earn no holder share. A transfer between an owner's associated account and another account of the same owner changes only the associated side. A direct Token-2022 burn does not run the transfer hook, so the record can show more coins than the account holds. Every `swap`, `claim_holder`, and hook transfer first reconciles the record with the account balance, and anyone may call `sync_holder(owner)` to do it at any time. When a record is reconciled downward, the burned coins earn nothing since the last checkpoint (the burn time is unknown); that share is returned to the holder pot as unallocated quote and paid to the remaining holders with the next fee. The EVM coin has no holder-callable burn, so this case does not arise there.
 
-On Solana, this transfer rule is installed through the Token-2022 transfer hook on the coin the program creates. The hook program is this Tamtry program. The hook authority, metadata authority, mint authority, and freeze authority do not exist after `create_coin`. On Robinhood Chain, the same rules are in the coin contract itself. A plain transfer that bypasses these rules must fail.
+On Solana, this transfer rule is installed through the Token-2022 transfer hook on the coin the program creates. The hook program is the separate `tamtry-hook` program. The hook authority, metadata authority, mint authority, and freeze authority do not exist after `create_coin`.
+
+### Solana transfer hook (2026-12-08)
+
+The holder books (holder records and the pool's holder fields) stay in `tamtry-solana`. `tamtry-hook` owns no books. The two programs meet at one instruction:
+
+* A wallet transfer runs Token-2022 -> `tamtry-hook` `Execute` -> `tamtry-solana::hook_transfer`. The hook signs that call with its PDA `["hook-authority"]`. `hook_transfer` refuses any other signer.
+* A `swap` runs `tamtry-solana` -> Token-2022 -> `tamtry-hook`. The swap has already written the books and marked the pool busy, so the hook returns without calling back. Nothing re-enters `tamtry-solana`.
+* `Execute` proceeds only when Token-2022 has set the `transferring` flag on both token accounts, the mint names `tamtry-hook` as its hook, the validation account is the hook's PDA for the mint, and the pool is the Tamtry pool PDA for the mint. `hook_transfer` re-checks the token accounts, the flags, the mint's hook, and every PDA itself.
+* `create_coin` has `tamtry-hook` write the mint's extra-account-metas list (`["extra-account-metas", mint]` under the hook program) through a CPI signed by the Tamtry config PDA. The hook refuses any other caller. The list is fixed and has six entries after the four standard accounts and the list itself: the Tamtry program id; the source owner's holder PDA and the destination owner's holder PDA (`["holder", mint, owner]` under Tamtry, owner read from bytes 32..64 of each token account; writable); the pool PDA (`["pool", mint]` under Tamtry; writable); the hook's `hook-authority` PDA; and the system program.
+* `swap` passes the list, the hook program, the hook PDA, and the Tamtry program id so Token-2022 can resolve the list. On Robinhood Chain, the same rules are in the coin contract itself. A plain transfer that bypasses these rules must fail.
 
 A claim pulls the pair asset to the caller's wallet, for the caller's entitlement only.
 
@@ -225,6 +235,9 @@ The program only exposes these instructions.
 | `crank_buyback` | anyone | Buys then burns, with no fee. At most 1% of the pair reserve per crank, and one crank per 600 seconds. |
 | `withdraw_protocol` | multisig | Withdraws the 20% launchpad share. |
 | `sync_holder` | anyone | Reconciles one holder record with the owner's associated coin account (a closed account counts as zero). Removes the weight of coins burned outside the hook. |
+| `hook_transfer` | the `tamtry-hook` program only (its `hook-authority` PDA signs) | Checkpoints the sender and the receiver for one Token-2022 transfer. Refused unless both token accounts are mid-transfer. |
+
+The hook program `tamtry-hook` exposes `initialize_extra_account_metas` (only with the Tamtry config PDA as signer, so only from `create_coin`) and the Token-2022 `Execute` interface. It has no other instruction and no admin.
 
 There is no instruction to withdraw liquidity, mint more, change the creator, change the percentages, or create a coin on another chain.
 
@@ -291,6 +304,7 @@ These tests must pass first, on both chains.
 * A holder claim does not make the pot negative, including at 2× weight.
 * Adding to a balance moves the hold start to the balance-weighted average, so dust barely moves it and aged dust plus a large buy stays near 1×. Moving tokens does not move the sender's hold clock to the receiver.
 * A direct burn is reconciled: the record follows the coin account and the burned coins stop carrying weight.
+* On Solana, buys and sells run end to end through Token-2022 and the transfer hook, and a direct or spoofed call to the hook or to `hook_transfer` changes nothing.
 * The crank burns coins, reduces the supply, and takes no fee.
 * Withdrawing liquidity and minting more both fail.
 * The mint authority, freeze authority, hook authority, and metadata authority no longer exist after `create_coin`.

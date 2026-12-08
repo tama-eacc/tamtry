@@ -57,13 +57,42 @@ Before any deploy, build with that one feature and confirm the artifact:
 ```
 cargo-build-sbf --manifest-path programs/tamtry-solana/Cargo.toml \
   --no-default-features --features solana-mainnet
+cargo-build-sbf --manifest-path programs/tamtry-hook/Cargo.toml \
+  --no-default-features --features solana-mainnet
 scripts/check-solana-artifact.sh target/deploy/tamtry_solana.so mainnet
 ```
 
 Use `solana-devnet` or `solana-localnet` for those clusters. The script checks
 that the `.so` contains that chain id and neither of the other two. Do not
 deploy an artifact that fails the check. Tests and the local LiteSVM harness
-pass `--features solana-localnet` the same way.
+pass `--features solana-localnet` the same way. The hook program carries no
+chain id (it never sees the authorization message), so the script does not
+apply to it. Build each program with its own `--manifest-path`: the hook links
+`tamtry-solana` as a library with `no-entrypoint`, and a combined build would
+unify that feature into the main program.
+
+### Transfer-hook boundary
+
+Every Tamtry mint names the separate `tamtry-hook` program as its Token-2022
+transfer hook, permanently (the hook authority is revoked in `create_coin`).
+The holder books live in `tamtry-solana`. The hook forwards a wallet transfer
+to `tamtry-solana::hook_transfer`, signed by its `["hook-authority"]` PDA, and
+skips the call while the pool is busy inside a `swap`, so no call re-enters
+`tamtry-solana`.
+
+* A direct or spoofed `Execute` fails: Token-2022 sets the `transferring` flag
+  on both token accounts only while it runs this mint's hook, and the hook and
+  `hook_transfer` both require it.
+* Only the hook program can sign for `hook-authority`. `hook_transfer` also
+  re-derives the holder and pool PDAs from the token accounts and the mint,
+  and checks that the mint's hook is `HOOK_PROGRAM_ID`.
+* Only `create_coin` can write a mint's extra-account-metas list: the hook
+  requires the Tamtry config PDA as signer.
+* The hook program's upgrade authority is in the trust base. A malicious hook
+  upgrade could pass a false amount into `hook_transfer` during a real
+  transfer and skew the holder books, or block every coin transfer. Use the
+  same hardware-backed multisig as the main program's upgrade authority, and
+  treat a hook upgrade with the same care.
 
 The preimage also contains SHA-256 of the metadata URI. The URI has to be
 `https://` or `ipfs://`. It cannot contain `@`, whitespace, a double quote,

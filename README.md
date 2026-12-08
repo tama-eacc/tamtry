@@ -38,12 +38,13 @@ Read [SPEC.md](SPEC.md) for the exact rules and [THREAT_MODEL.md](THREAT_MODEL.m
 
 | Path | What it is |
 |-|-|
-| `programs/tamtry-solana` | Solana program (Anchor, Token-2022 with a transfer hook): `create_coin`, `swap`, claims, buyback crank. |
+| `programs/tamtry-solana` | Solana program (Anchor, Token-2022): `create_coin`, `swap`, claims, buyback crank, and the holder books. |
+| `programs/tamtry-hook` | The coins' Token-2022 transfer-hook program. It holds only each mint's extra-account-metas list and forwards plain transfers to `tamtry-solana::hook_transfer`, signed by its `hook-authority` PDA. |
 | `evm/` | Solidity (Foundry). `TamtryFactory` creates `TamtryCoin` pools with CREATE2. One factory per EVM chain, non-upgradeable. |
 | `crates/tamtry-message` | Canonical launch-authorization encodings shared by the server and the program: SHA-256 plus ed25519 for Solana, EIP-712 plus secp256k1 for EVM. Includes test vectors. |
 | `server/` | Launch authorization server (`tamtry-launch-auth`). It validates a launch request and asks a **remote signer** for the operator signature. It never holds an operator key. |
 | `web/` | Next.js static web client (wallet connect, launch form, swap, docs page). |
-| `tests/create-coin` | LiteSVM integration tests for the Solana `create_coin` path. |
+| `tests/create-coin` | LiteSVM integration tests on the real Token-2022 program: `create_coin`, buys and sells through the hook, wallet transfers, burns and `sync_holder`, claims, the buyback crank, operator rotation, and refused direct or spoofed hook calls. |
 | `scripts/` | `check-solana-artifact.sh` verifies that a built `.so` contains exactly one cluster id. |
 
 How a launch works:
@@ -121,6 +122,7 @@ Copy `web/.env.example` to `web/.env.local` and fill in only what you need. Ever
 | `NEXT_PUBLIC_TAMTRY_AUTH_DOMAIN`, `NEXT_PUBLIC_TAMTRY_AUTH_URI` | Domain and URI used in the wallet login message. Must match the server config `domain` and `uri`. |
 | `NEXT_PUBLIC_TAMTRY_OPERATOR_PUBKEY` | 32-byte ed25519 Solana operator public key (hex). |
 | `NEXT_PUBLIC_TAMTRY_SOLANA_RPC_URL`, `NEXT_PUBLIC_TAMTRY_SOLANA_PROGRAM_ID` | Solana RPC and the deployed program id. |
+| `NEXT_PUBLIC_TAMTRY_SOLANA_HOOK_PROGRAM_ID` | The deployed `tamtry-hook` program id. It must equal `HOOK_PROGRAM_ID` compiled into `tamtry-solana` and differ from the program id. Empty keeps Solana launches and swaps closed. |
 | `NEXT_PUBLIC_SOLANA_CLUSTER` | `mainnet`, `devnet`, or `localnet`. Must match the program build and the server. |
 | `NEXT_PUBLIC_TAMTRY_SOLANA_QUOTES` | JSON array of `{symbol,address,decimals,tokenProgram,wrapNative}`. |
 | `NEXT_PUBLIC_SOLANA_ADDRESS_LOOKUP_TABLE` | Address lookup table for `create_coin` (see `web/scripts/address-lookup-table.md`). Empty keeps signing closed. |
@@ -195,16 +197,23 @@ The program has no default cluster. Pass exactly one cluster feature.
 
 ```bash
 cargo test --locked -p tamtry-solana --no-default-features --features solana-localnet
+cargo test --locked -p tamtry-hook --no-default-features --features solana-localnet
 cargo clippy --locked -p tamtry-solana --no-default-features --features solana-localnet -- -D warnings
+cargo clippy --locked -p tamtry-hook --no-default-features --features solana-localnet -- -D warnings
 
-# Build the on-chain artifact (needs the Agave toolchain)
+# Build the two on-chain artifacts (needs the Agave toolchain). Build each one
+# with its own --manifest-path: the hook links tamtry-solana as a library with
+# `no-entrypoint`, and one combined workspace build would unify that feature
+# into the main program too.
 cargo-build-sbf --manifest-path programs/tamtry-solana/Cargo.toml \
   --no-default-features --features solana-devnet
-# Confirm the build contains exactly one cluster id
+cargo-build-sbf --manifest-path programs/tamtry-hook/Cargo.toml \
+  --no-default-features --features solana-devnet
+# Confirm the main build contains exactly one cluster id
 scripts/check-solana-artifact.sh target/deploy/tamtry_solana.so devnet
 ```
 
-Integration tests with LiteSVM need the SBF artifacts. CI builds `tamtry-solana` with `--features solana-localnet` and the CPI probe, downloads pinned SPL program binaries (SHA-256 checked), then runs `cargo test --locked --manifest-path tests/create-coin/Cargo.toml`. See `.github/workflows/rust.yml` for the exact steps.
+Integration tests with LiteSVM need the SBF artifacts. CI builds `tamtry-solana` and `tamtry-hook` with `--features solana-localnet` and the CPI probe, downloads pinned SPL program binaries (SHA-256 checked), then runs `cargo test --locked --manifest-path tests/create-coin/Cargo.toml`. See `.github/workflows/rust.yml` for the exact steps.
 
 ### Launch server
 
@@ -315,21 +324,36 @@ You need for each EVM testnet:
 ### Solana devnet
 
 1. Install the Agave CLI, create or import a **devnet-only** keypair outside this repository, and request an airdrop: `solana config set --url devnet`, `solana airdrop 2`.
-2. Generate a new program keypair, put its public key into `declare_id!(...)` in `programs/tamtry-solana/src/lib.rs`, and rebuild. The id compiled into the program must equal the id you deploy to:
+2. Generate two new program keypairs, one for `tamtry-solana` and one for the separate hook program `tamtry-hook`, and put their public keys into the source. The ids compiled into the programs must equal the ids you deploy to. The repository's ids are placeholders; nobody holds a key for the hook placeholder.
+
+   * `programs/tamtry-solana/src/lib.rs`: `declare_id!(...)` is the main program id, and `HOOK_PROGRAM_ID` is the hook program id.
+   * `programs/tamtry-hook/src/lib.rs`: `declare_id!(...)` is the hook program id. It must equal `HOOK_PROGRAM_ID`, or the hook does not compile. The hook reads the main program id from `tamtry-solana`, so it has no second copy to edit.
+   * Update the ids in `tests/create-coin/tests/create_coin.rs` (`TAMTRY`, `HOOK`) if you run the LiteSVM tests against your ids.
 
    ```bash
    solana-keygen new --outfile <path outside the repo>/tamtry-devnet-program.json --no-bip39-passphrase   # devnet only
+   solana-keygen new --outfile <path outside the repo>/tamtry-hook-devnet-program.json --no-bip39-passphrase   # devnet only
    solana address -k <path outside the repo>/tamtry-devnet-program.json
-   # edit declare_id!, then:
+   solana address -k <path outside the repo>/tamtry-hook-devnet-program.json
+   # edit the ids, then build each program on its own:
    cargo-build-sbf --manifest-path programs/tamtry-solana/Cargo.toml \
+     --no-default-features --features solana-devnet
+   cargo-build-sbf --manifest-path programs/tamtry-hook/Cargo.toml \
      --no-default-features --features solana-devnet
    scripts/check-solana-artifact.sh target/deploy/tamtry_solana.so devnet
    ```
 
-3. Deploy: `solana program deploy target/deploy/tamtry_solana.so --program-id <path outside the repo>/tamtry-devnet-program.json`.
+3. Deploy the hook program first, then the main program. `create_coin` calls the hook program to write each coin's extra-account-metas list, so the hook must exist before the first launch. Use the same multisig as the upgrade authority of both programs: every Tamtry mint names the hook program forever, and its upgrade authority is part of the holder-books trust base (see `docs/SECURITY_REVIEW.md`).
+
+   ```bash
+   solana program deploy target/deploy/tamtry_hook.so --program-id <path outside the repo>/tamtry-hook-devnet-program.json
+   solana program deploy target/deploy/tamtry_solana.so --program-id <path outside the repo>/tamtry-devnet-program.json
+   ```
+
+   The hook program has no `init` and no global config. There is nothing to configure on it after deploy.
 4. Call `init(operator)` once with the **multisig** account as signer, co-signed by the program's **upgrade authority** (the same key may fill both roles). The accounts are `multisig`, `config`, `system_program`, the program id, its ProgramData account, and `upgrade_authority`. The program rejects `init` from anyone else, so nobody can claim the config between your deploy and your `init`. Do this before you make the program immutable: a program with no upgrade authority can no longer be initialized. `operator` must be your Solana operator public key and must differ from the multisig. The repository has no `init` command-line client. Use an Anchor client or script of your own (the instruction layout is in `programs/tamtry-solana/src/lib.rs`). Then call `set_quote(min_deposit, enabled)` for each quote mint (for example WSOL).
 5. Create the address lookup table described in `web/scripts/address-lookup-table.md`. Run `node web/scripts/print-address-lookup-table.mjs <PROGRAM_ID>` to print the addresses and the `solana address-lookup-table` commands. Freeze the table once it is complete.
-6. Configure the server: `solana.cluster = "devnet"`, `solana.program`, `solana.quotes`, `operator_pubkey`, and `signer_url`. Configure the web client: `NEXT_PUBLIC_SOLANA_CLUSTER=devnet`, `NEXT_PUBLIC_TAMTRY_SOLANA_RPC_URL`, `NEXT_PUBLIC_TAMTRY_SOLANA_PROGRAM_ID`, `NEXT_PUBLIC_TAMTRY_OPERATOR_PUBKEY`, `NEXT_PUBLIC_TAMTRY_SOLANA_QUOTES`, and `NEXT_PUBLIC_SOLANA_ADDRESS_LOOKUP_TABLE`.
+6. Configure the server: `solana.cluster = "devnet"`, `solana.program`, `solana.quotes`, `operator_pubkey`, and `signer_url`. The server only signs launch authorizations and does not need the hook id. Configure the web client: `NEXT_PUBLIC_SOLANA_CLUSTER=devnet`, `NEXT_PUBLIC_TAMTRY_SOLANA_RPC_URL`, `NEXT_PUBLIC_TAMTRY_SOLANA_PROGRAM_ID`, `NEXT_PUBLIC_TAMTRY_SOLANA_HOOK_PROGRAM_ID`, `NEXT_PUBLIC_TAMTRY_OPERATOR_PUBKEY`, `NEXT_PUBLIC_TAMTRY_SOLANA_QUOTES`, and `NEXT_PUBLIC_SOLANA_ADDRESS_LOOKUP_TABLE`.
 7. Launch a test coin from the web client with a devnet wallet. The mint keypair must have an address ending in `tagc`; the web client grinds it in a same-origin browser worker (`web/workers/tagc.worker.ts`), so a launch can take a while on a slow device.
 
 Mainnet deployment is out of scope for this guide. It additionally needs hardware-backed multisigs for the owner and fee roles, a KMS/HSM operator signer, monitoring of the operator events, and an independent security audit. See `SPEC.md` ("Before mainnet").

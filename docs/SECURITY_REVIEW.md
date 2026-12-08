@@ -8,7 +8,7 @@
 ## Scope
 
 * `evm/` (factory, coin, math, Foundry tests)
-* `programs/tamtry-solana/` and `tests/create-coin/` (Anchor program, LiteSVM tests)
+* `programs/tamtry-solana/`, `programs/tamtry-hook/` and `tests/create-coin/` (Anchor programs, LiteSVM tests)
 * `server/` and `crates/` (HTTP API, challenge flow, remote signers, rate limits)
 * `web/` (Next.js client, CSP headers, transaction builders)
 * `.github/workflows/` and dependency lockfiles
@@ -23,7 +23,7 @@ Severity is the reviewer's judgement for a mainnet deployment.
 
 | ID | Severity | Area | Finding | Status |
 |---|---|---|---|---|
-| C1 | Critical (function) | Solana | Found by the end-to-end LiteSVM test added in the follow-up. `swap` cannot succeed: Tamtry is its own Token-2022 transfer-hook program, so a swap's coin transfer is Tamtry -> Token-2022 -> Tamtry, a re-entrant CPI the Solana runtime refuses (`ReentrancyNotAllowed`). Every buy and sell reverts. No funds can be stolen, but a creator's deposit would sit in a pool nobody can trade, with no liquidity exit. | **Not fixed. Blocks any Solana deployment.** Needs a design change, for example a separate hook program that owns the holder records. |
+| C1 | Critical (function) | Solana | Found by the end-to-end LiteSVM test added in the follow-up. `swap` cannot succeed: Tamtry is its own Token-2022 transfer-hook program, so a swap's coin transfer is Tamtry -> Token-2022 -> Tamtry, a re-entrant CPI the Solana runtime refuses (`ReentrancyNotAllowed`). Every buy and sell reverts. No funds can be stolen, but a creator's deposit would sit in a pool nobody can trade, with no liquidity exit. | **Fixed.** The transfer hook is now a separate program, `tamtry-hook`. A swap is Tamtry -> Token-2022 -> `tamtry-hook`, which returns without calling back while the pool is busy. A wallet transfer is Token-2022 -> `tamtry-hook` -> `tamtry-solana::hook_transfer`, signed by the hook's PDA. The holder books stay in `tamtry-solana`. See "Transfer-hook boundary (C1)". LiteSVM end-to-end tests now run real buys and sells, wallet transfers, dust, burns and `sync_holder`, claims and the buyback crank through Token-2022 and the hook, and check that direct and spoofed hook calls are refused and change nothing. |
 | H1 | High | EVM, Solana | `crankBuyback` / `crank_buyback` was permissionless and could spend the whole buyback balance in one call. A buy, crank, sell sandwich captured most of the buyback chest in one transaction (about 81% in a proof of concept). | **Fixed.** One crank spends at most 1% of the pair reserve (about a 2% price move, below the roughly 6% round-trip fee) and cranks are at least 600 seconds apart on each pool. Tests cover the cap, the interval, and sandwiches at several sizes, including a fuzz test. |
 | H2 | High | Solana | `init` was permissionless. Anyone could call it between deploy and the deployer's `init` and install their own fee multisig and launch operator. | **Fixed.** `init` must be co-signed by the program's upgrade authority (checked through ProgramData). LiteSVM test added. |
 | M1 | Medium | EVM | The operator check used `SignatureChecker`, which falls back to ERC-1271 if the operator address has code (for example an EIP-7702 delegation set after the operator was installed). | **Fixed.** `createCoin` accepts only an ECDSA signature recovered to the operator. Test added. |
@@ -49,6 +49,55 @@ The 1% cap and 600-second interval make an atomic sandwich unprofitable, but cra
 public and predictable. A patient trader can position before an expected crank and sell after
 it, and keepers compete for when cranks happen. The parameters are a trade-off between buyback
 speed and extractable value and may need tuning.
+
+## Transfer-hook boundary (C1)
+
+The holder books (holder records and the pool's holder fields) stay in `tamtry-solana`, so
+`swap`, `claim_holder`, `sync_holder` and `open_holder` work on them directly as before. The new
+`tamtry-hook` program owns only each mint's extra-account-metas list.
+
+Call paths:
+
+* `swap`: `tamtry-solana` writes the books, marks the pool busy, then calls Token-2022, which calls
+  `tamtry-hook`. The hook sees the busy pool and returns. Nothing re-enters `tamtry-solana`.
+* Wallet transfer: Token-2022 -> `tamtry-hook` -> `tamtry-solana::hook_transfer`.
+
+Checks on the boundary:
+
+1. `tamtry-hook` `Execute` requires the Token-2022 `transferring` flag on both token accounts.
+   Token-2022 sets it only while it runs the mint's hook, so a direct call, or a call from another
+   program, fails before anything is read. The mint must name `tamtry-hook` as its hook; the
+   validation account must be the hook's PDA for that mint and owned by the hook; the pool must be
+   the Tamtry pool PDA for the mint, owned by Tamtry, and decode as a pool of that mint.
+2. Only `tamtry-hook` can sign for its `["hook-authority"]` PDA, and it signs only after those
+   checks. `hook_transfer` accepts no other signer (`address` constraint plus `Signer`).
+3. `hook_transfer` trusts the hook only for the amount and the transfer-authority account (used
+   only as a rent payer that never signs here): it re-checks the token
+   program owner, the mints, the `transferring` flags, that the mint's hook is
+   `HOOK_PROGRAM_ID`, and re-derives the pool and both holder PDAs from the mint and the token
+   accounts' owners.
+4. The extra-account-metas list is written once, in `create_coin`, through a CPI the Tamtry
+   config PDA signs; the hook refuses any other signer, so no third party can create or
+   front-run a list. The list is fixed: the Tamtry program, both holder PDAs and the pool PDA
+   (external PDAs under Tamtry, writable), the hook PDA, and the system program. Token-2022
+   refuses a transfer whose accounts do not match it.
+5. Program ids are cross-checked at compile time: `tamtry-hook`'s declared id must equal
+   `tamtry_solana::HOOK_PROGRAM_ID`, and it takes the main program id from the `tamtry-solana`
+   crate.
+
+New risks and costs of this design:
+
+* The hook program's upgrade authority is in the trust base. It cannot sign `hook_transfer`
+  outside a real Token-2022 transfer of a Tamtry coin, but a malicious upgrade could pass a false
+  amount during one and skew holder books, or make every coin transfer fail. Every mint names the
+  hook forever. Use the same hardware-backed multisig as the main program's upgrade authority.
+* A wallet transfer is one CPI level deeper than before (Token-2022 -> hook -> Tamtry), which
+  leaves one level less for programs that move the coin through their own CPI.
+* A wallet transfer costs about 90,000 compute units in the LiteSVM test, within the default
+  200,000 per instruction.
+* Breaking: coins launched by an earlier build name the old program as their hook and cannot be
+  migrated (the hook authority is revoked). No Solana deployment exists, so a fresh deploy of both
+  programs is required. Clients must pass the new extra accounts.
 
 ## How direct burns are handled (L1)
 
@@ -94,7 +143,8 @@ addresses use the reserved `example.invalid` domain, and commits use a GitHub no
 
 ## Recommendations
 
-1. Fix C1 before any Solana deployment, and add an end-to-end swap test.
-2. Independent audit of `evm/` and `programs/tamtry-solana/` before mainnet.
+1. Independent audit of `evm/`, `programs/tamtry-solana/` and `programs/tamtry-hook/` before
+   mainnet, including the transfer-hook boundary above.
+2. Put both Solana programs under the same hardware-backed multisig upgrade authority.
 3. Do the D3 upgrade in its own PR.
 4. Re-run dependency audits (`npm audit`, `cargo audit`) before each release.
