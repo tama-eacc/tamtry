@@ -135,6 +135,7 @@ export function CoinPage() {
           ? buildSwapTx({
               configuredProgram: config.solanaProgram,
               tamtryProgram: config.solanaProgram,
+              hookProgram: config.solanaHookProgram,
               user: solana.publicKey.toBase58(),
               mint: address,
               quoteMint: listed.address,

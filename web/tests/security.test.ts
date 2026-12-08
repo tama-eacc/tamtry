@@ -4,7 +4,7 @@ import { getPublicKeyAsync, signAsync } from "@noble/ed25519";
 import { parseAddress } from "@/lib/address";
 import { validateAuthorization, validateChallenge, type LaunchFields } from "@/lib/auth";
 import { bytesToHex } from "@/lib/bytes";
-import { readConfig } from "@/lib/config";
+import { chainReady, readConfig } from "@/lib/config";
 import { authorizationHash, canonicalMessage } from "@/lib/message";
 import { coinFromPath, coinRoute, parseIndexerPayload } from "@/lib/indexer";
 import { displayText, imageOk } from "@/lib/media";
@@ -204,5 +204,29 @@ describe("inputs", () => {
     expect(config.evm.robinhood.factory).toBeNull();
     expect(config.evm.bsc.factory).toBeNull();
     expect(config.authUrl).toBeNull();
+  });
+
+  it("keeps Solana closed without a separate, valid hook program id", () => {
+    const base = {
+      NEXT_PUBLIC_TAMTRY_SOLANA_PROGRAM_ID: "CKMBrs9CxEKDFsV5MkwiS3ELFJTEqzZ6bVpyzzEvX9kq",
+      NEXT_PUBLIC_TAMTRY_SOLANA_RPC_URL: "https://rpc.example.invalid/sol",
+      NEXT_PUBLIC_SOLANA_CLUSTER: "devnet",
+      NEXT_PUBLIC_TAMTRY_AUTH_URL: "https://auth.example.invalid",
+      NEXT_PUBLIC_TAMTRY_OPERATOR_PUBKEY: "ab".repeat(32),
+      NEXT_PUBLIC_TAMTRY_SOLANA_QUOTES: JSON.stringify([
+        { symbol: "SOL", address: "So11111111111111111111111111111111111111112", decimals: 9, tokenProgram: "spl", wrapNative: true },
+      ]),
+    };
+    const missing = readConfig(base);
+    expect(missing.solanaHookProgram).toBeNull();
+    expect(chainReady(missing, "solana")).toBe(false);
+    const same = readConfig({ ...base, NEXT_PUBLIC_TAMTRY_SOLANA_HOOK_PROGRAM_ID: base.NEXT_PUBLIC_TAMTRY_SOLANA_PROGRAM_ID });
+    expect(same.solanaHookProgram).toBeNull();
+    expect(chainReady(same, "solana")).toBe(false);
+    const placeholder = readConfig({ ...base, NEXT_PUBLIC_TAMTRY_SOLANA_HOOK_PROGRAM_ID: "REPLACE_WITH_HOOK_PROGRAM_ADDRESS" });
+    expect(placeholder.solanaHookProgram).toBeNull();
+    const ready = readConfig({ ...base, NEXT_PUBLIC_TAMTRY_SOLANA_HOOK_PROGRAM_ID: "HoJ8whWuncvdyQTfJm2ZQymkjhj9tViUDcR1vF4jCF79" });
+    expect(ready.solanaHookProgram).toBe("HoJ8whWuncvdyQTfJm2ZQymkjhj9tViUDcR1vF4jCF79");
+    expect(chainReady(ready, "solana")).toBe(true);
   });
 });

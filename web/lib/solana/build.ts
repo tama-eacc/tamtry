@@ -156,9 +156,18 @@ export function wsolShortfall(balance: bigint | null, deposit: bigint): { ataExi
   return { ataExists: true, lamports: deposit - balance };
 }
 
+/** The configured hook program, which must be set and differ from Tamtry. */
+function hookProgramOf(hookProgram: string | null, programId: PublicKey): PublicKey {
+  if (!hookProgram) throw new Error("The Solana hook program id is not configured.");
+  const hook = new PublicKey(hookProgram);
+  if (hook.equals(programId)) throw new Error("The hook program must not be the Tamtry program.");
+  return hook;
+}
+
 export function buildCreateCoinTx(args: {
   configuredProgram: string | null;
   tamtryProgram: string;
+  hookProgram: string | null;
   creator: string;
   mint: string;
   quoteMint: string;
@@ -202,6 +211,7 @@ export function buildCreateCoinTx(args: {
   instructions.push(
     createCoinInstruction({
       programId,
+      hookProgramId: hookProgramOf(args.hookProgram, programId),
       creator,
       mint,
       quoteMint,
@@ -295,6 +305,7 @@ export function partialSignMint(tx: Transaction | VersionedTransaction, secret: 
 export function buildSwapTx(args: {
   configuredProgram: string | null;
   tamtryProgram: string;
+  hookProgram: string | null;
   user: string;
   mint: string;
   quoteMint: string;
@@ -329,6 +340,7 @@ export function buildSwapTx(args: {
   instructions.push(
     swapInstruction({
       programId,
+      hookProgramId: hookProgramOf(args.hookProgram, programId),
       user,
       mint,
       quoteMint,

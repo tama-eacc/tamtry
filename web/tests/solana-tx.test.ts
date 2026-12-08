@@ -38,6 +38,7 @@ import {
 } from "@/lib/solana/instructions";
 
 const PROGRAM = "CKMBrs9CxEKDFsV5MkwiS3ELFJTEqzZ6bVpyzzEvX9kq";
+const HOOK = "HoJ8whWuncvdyQTfJm2ZQymkjhj9tViUDcR1vF4jCF79";
 const MINT = "cGfHiC6Kgg3FpFZvgwGcswsCRtp4aBP2fzuXRQAtagc";
 const CREATOR = Keypair.generate().publicKey.toBase58();
 const WSOL = KNOWN_SOLANA_PROGRAMS.wsol;
@@ -77,12 +78,14 @@ describe("solana transaction builders", () => {
     const { nonce, operator, message, signature } = fields();
     const legacy = legacyFullCreate({ nonce, operator, message, signature });
     // The previous preimage, plus wrap, was 1323 bytes. Version 2 adds the URI
-    // hash and a longer cluster id, so the same shape is 1364 and still over 1232.
-    expect(legacy, `legacy full-message packet is ${legacy} bytes`).toBe(1364);
+    // hash and a longer cluster id (1364). The separate hook program adds one
+    // more 32-byte account key, so the same shape is 1396 and still over 1232.
+    expect(legacy, `legacy full-message packet is ${legacy} bytes`).toBe(1396);
 
     const bare = buildCreateCoinTx({
       configuredProgram: PROGRAM,
       tamtryProgram: PROGRAM,
+      hookProgram: HOOK,
       creator: CREATOR,
       mint: MINT,
       quoteMint: WSOL,
@@ -123,6 +126,7 @@ describe("solana transaction builders", () => {
     const packed = buildCreateCoinTx({
       configuredProgram: PROGRAM,
       tamtryProgram: PROGRAM,
+      hookProgram: HOOK,
       creator: CREATOR,
       mint: MINT,
       quoteMint: USDC,
@@ -152,7 +156,10 @@ describe("solana transaction builders", () => {
     expect(staticKeys).not.toContain(config.toBase58());
     expect(staticKeys).not.toContain(KNOWN_SOLANA_PROGRAMS.instructions);
     expect(packed.versioned?.message.addressTableLookups[0]?.readonlyIndexes.length).toBeGreaterThan(0);
-    expect(packed.bytes, `worst packet ${packed.bytes}`).toBe(1151);
+    // The hook program id is a static key (32 bytes more than when Tamtry was
+    // its own hook). The worst case still keeps the 32-byte margin.
+    expect(staticKeys).toContain(HOOK);
+    expect(packed.bytes, `worst packet ${packed.bytes}`).toBe(1183);
     expect(packed.bytes).toBeLessThanOrEqual(PACKET_LIMIT - PACKET_MARGIN);
     expect(packed.fits).toBe(true);
     const listed = new Set(staticLookupAddresses(new PublicKey(PROGRAM)).map((key) => key.toBase58()));
@@ -220,6 +227,7 @@ describe("solana transaction builders", () => {
       buildCreateCoinTx({
         configuredProgram: PROGRAM,
       tamtryProgram: PROGRAM,
+        hookProgram: HOOK,
         creator: CREATOR,
         mint: CREATOR,
         quoteMint: WSOL,
@@ -249,6 +257,7 @@ describe("solana transaction builders", () => {
     const buy = buildSwapTx({
       configuredProgram: PROGRAM,
       tamtryProgram: PROGRAM,
+      hookProgram: HOOK,
       user: CREATOR,
       mint: MINT,
       quoteMint: WSOL,
@@ -267,6 +276,7 @@ describe("solana transaction builders", () => {
     const present = buildSwapTx({
       configuredProgram: PROGRAM,
       tamtryProgram: PROGRAM,
+      hookProgram: HOOK,
       user: CREATOR,
       mint: MINT,
       quoteMint: WSOL,
@@ -281,6 +291,67 @@ describe("solana transaction builders", () => {
     const swap = present.transaction.instructions.at(-1);
     expect(bytesToHex(Uint8Array.from(swap!.data).slice(0, 8))).toBe("f8c69e91e17587c8");
     expect(swap!.data[8]).toBe(1);
+  });
+
+  it("names the separate hook program in create and swap, and refuses a missing or same-id hook", () => {
+    const { nonce, operator, message, signature } = fields();
+    const hook = new PublicKey(HOOK);
+    const mint = new PublicKey(MINT);
+    const metas = PublicKey.findProgramAddressSync([Buffer.from("extra-account-metas"), mint.toBuffer()], hook)[0];
+    const signer = PublicKey.findProgramAddressSync([Buffer.from("hook-authority")], hook)[0];
+    const createArgs = {
+      configuredProgram: PROGRAM,
+      tamtryProgram: PROGRAM,
+      hookProgram: HOOK as string | null,
+      creator: CREATOR,
+      mint: MINT,
+      quoteMint: WSOL,
+      quoteTokenProgram: "spl" as const,
+      wrapNative: true,
+      name: "doge",
+      ticker: "DOGE",
+      uri: "https://launch.example.invalid/m/1",
+      supplyWhole: 1_000_000n,
+      quoteDeposit: 50_000_000n,
+      expiry: 1_700_000_000n,
+      nonce,
+      operator,
+      signature,
+      message,
+    };
+    const create = buildCreateCoinTx(createArgs).transaction.instructions.at(-1)!;
+    expect(create.keys[4]?.pubkey.toBase58()).toBe(HOOK);
+    expect(create.keys[6]?.pubkey.equals(metas)).toBe(true);
+    expect(create.keys[6]?.isWritable).toBe(true);
+    expect(() => buildCreateCoinTx({ ...createArgs, hookProgram: null })).toThrow(/hook program/);
+    expect(() => buildCreateCoinTx({ ...createArgs, hookProgram: PROGRAM })).toThrow(/hook program/);
+
+    const swapArgs = {
+      configuredProgram: PROGRAM,
+      tamtryProgram: PROGRAM,
+      hookProgram: HOOK as string | null,
+      user: CREATOR,
+      mint: MINT,
+      quoteMint: WSOL,
+      quoteTokenProgram: "spl" as const,
+      wrapNative: false,
+      side: "buy" as const,
+      amountIn: 1n,
+      minOut: 1n,
+      holderExists: true,
+    };
+    const swap = buildSwapTx(swapArgs).transaction.instructions.at(-1)!;
+    expect(swap.keys.length).toBe(18);
+    expect(swap.keys[10]?.pubkey.equals(metas)).toBe(true);
+    expect(swap.keys[11]?.pubkey.toBase58()).toBe(HOOK);
+    expect(swap.keys[12]?.pubkey.equals(signer)).toBe(true);
+    expect(swap.keys[13]?.pubkey.toBase58()).toBe(PROGRAM);
+    for (const key of swap.keys.slice(10, 14)) {
+      expect(key.isSigner).toBe(false);
+      expect(key.isWritable).toBe(false);
+    }
+    expect(() => buildSwapTx({ ...swapArgs, hookProgram: null })).toThrow(/hook program/);
+    expect(() => buildSwapTx({ ...swapArgs, hookProgram: PROGRAM })).toThrow(/hook program/);
   });
 
   it("encodes claim and crank against the configured program only", () => {
@@ -418,6 +489,7 @@ function legacyFullCreate(args: { nonce: Uint8Array; operator: Uint8Array; messa
   for (const ix of wrapWsol(creator, 50_000_000n)) tx.add(ix);
   tx.add(createCoinInstruction({
     programId: new PublicKey(PROGRAM),
+    hookProgramId: new PublicKey(HOOK),
     creator,
     mint: new PublicKey(MINT),
     quoteMint: WSOL_MINT,

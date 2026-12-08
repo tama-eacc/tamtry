@@ -242,7 +242,7 @@ export function LaunchPage() {
         return;
       }
       const held = mintRef.current;
-      if (!held || !isTagcAddress(held.address) || !config.solanaRpc || !config.solanaProgram) {
+      if (!held || !isTagcAddress(held.address) || !config.solanaRpc || !config.solanaProgram || !config.solanaHookProgram) {
         setError(held ? "This chain is not configured. Mainnet is not live, so signing stays closed." : "Still grinding a mint that ends in tagc. The secret stays in this browser, and nothing is sent until one is found.");
         return;
       }
@@ -252,6 +252,7 @@ export function LaunchPage() {
         await prepareSolana({
           rpc: config.solanaRpc,
           programId: config.solanaProgram,
+          hookProgramId: config.solanaHookProgram,
           creator: solana.publicKey.toBase58(),
           mintAddress: held.address,
           name: storedName,
@@ -659,6 +660,7 @@ async function prepareEvm(args: {
 async function prepareSolana(args: {
   rpc: string;
   programId: string;
+  hookProgramId: string;
   creator: string;
   mintAddress: string;
   name: string;
@@ -735,6 +737,7 @@ async function prepareSolana(args: {
   const probe = buildCreateCoinTx({
     configuredProgram: args.programId,
     tamtryProgram: args.programId,
+    hookProgram: args.hookProgramId,
     creator: creator.canonical,
     mint: coin.canonical,
     quoteMint: listed.address,
@@ -852,6 +855,7 @@ async function prepareSolana(args: {
   const built = buildCreateCoinTx({
     configuredProgram: args.programId,
     tamtryProgram: args.programId,
+    hookProgram: args.hookProgramId,
     creator: creator.canonical,
     mint: coin.canonical,
     quoteMint: listed.address,
