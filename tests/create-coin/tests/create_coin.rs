@@ -823,3 +823,272 @@ fn operator_can_be_revoked_and_rotated() {
     );
     world.svm.send_transaction(fresh_tx).expect("new operator launches");
 }
+
+fn launch_ok_coin(world: &mut World) -> Address {
+    let ok = launch_for(world, NAME, TICKER, NOW + 600);
+    let tx = compile(
+        world,
+        create_instructions(world, &ok, &ok.signature),
+        &[&world.creator, &ok.mint],
+    );
+    world.svm.send_transaction(tx).expect("valid create");
+    ok.mint.pubkey()
+}
+
+struct HolderView {
+    balance: u64,
+    weight_bps: u64,
+    hold_since: i64,
+}
+
+fn holder_view(world: &World, mint: &Address, owner: &Address) -> HolderView {
+    let holder = pda(&id(TAMTRY), &[b"holder", mint.as_ref(), owner.as_ref()]);
+    let data = world.svm.get_account(&holder).expect("holder record").data;
+    let word = |at: usize| u64::from_le_bytes(data[at..at + 8].try_into().unwrap());
+    HolderView {
+        balance: word(72),
+        weight_bps: word(80),
+        hold_since: word(88) as i64,
+    }
+}
+
+fn coin_balance(world: &World, owner: &Address, mint: &Address) -> u64 {
+    token_amount(
+        world
+            .svm
+            .get_account(&ata(owner, &id(TOKEN_2022), mint))
+            .as_ref()
+            .expect("coin account"),
+    )
+}
+
+fn send_ok(world: &mut World, signers: &[&Keypair], ixs: Vec<Instruction>) {
+    world.svm.expire_blockhash();
+    let mut all = vec![ComputeBudgetInstruction::set_compute_unit_limit(1_400_000)];
+    all.extend(ixs);
+    let payer = signers[0].pubkey();
+    let tx = Transaction::new(signers, Message::new(&all, Some(&payer)), world.svm.latest_blockhash());
+    if let Err(err) = world.svm.send_transaction(tx) {
+        panic!("{:?}\n{}", err.err, err.meta.logs.join("\n"));
+    }
+}
+
+/// Byte offset of `Pool::coin_reserve` for a pool created with NAME, TICKER and URI.
+fn pool_coin_reserve_offset() -> usize {
+    8 + 5 * 32 + (4 + NAME.len()) + (4 + TICKER.len()) + (4 + URI.len()) + 8
+}
+
+fn patch_u64(data: &mut [u8], at: usize, f: impl FnOnce(u64) -> u64) {
+    let old = u64::from_le_bytes(data[at..at + 8].try_into().unwrap());
+    data[at..at + 8].copy_from_slice(&f(old).to_le_bytes());
+}
+
+/// Give `owner` `amount` coins out of the pool vault and a matching holder
+/// record, as a buy would. `swap` cannot run here: see the note on
+/// `holder_books_follow_transfers_dust_and_burns`.
+fn seed_holder(world: &mut World, mint: &Address, owner: &Keypair, amount: u64) {
+    let tamtry = id(TAMTRY);
+    let pool = pda(&tamtry, &[b"pool", mint.as_ref()]);
+    send_ok(
+        world,
+        &[owner],
+        vec![
+            create_coin_ata_ix(&owner.pubkey(), &owner.pubkey(), mint),
+            open_holder_ix(&owner.pubkey(), mint, &owner.pubkey()),
+        ],
+    );
+    let vault = ata(&pool, &id(TOKEN_2022), mint);
+    let mut vault_account = world.svm.get_account(&vault).unwrap();
+    patch_u64(&mut vault_account.data, 64, |v| v - amount);
+    world.svm.set_account(vault, vault_account).unwrap();
+    let user = ata(&owner.pubkey(), &id(TOKEN_2022), mint);
+    let mut user_account = world.svm.get_account(&user).unwrap();
+    patch_u64(&mut user_account.data, 64, |v| v + amount);
+    world.svm.set_account(user, user_account).unwrap();
+    let mut pool_account = world.svm.get_account(&pool).unwrap();
+    let reserve = pool_coin_reserve_offset();
+    patch_u64(&mut pool_account.data, reserve, |v| v - amount);
+    let weighted = reserve + 6 * 8 + 16;
+    let old = u128::from_le_bytes(pool_account.data[weighted..weighted + 16].try_into().unwrap());
+    let new = old + u128::from(amount) * 10_000;
+    pool_account.data[weighted..weighted + 16].copy_from_slice(&new.to_le_bytes());
+    world.svm.set_account(pool, pool_account).unwrap();
+    let holder = pda(&tamtry, &[b"holder", mint.as_ref(), owner.pubkey().as_ref()]);
+    let mut holder_account = world.svm.get_account(&holder).unwrap();
+    patch_u64(&mut holder_account.data, 72, |_| amount);
+    patch_u64(&mut holder_account.data, 80, |_| 10_000);
+    patch_u64(&mut holder_account.data, 88, |_| NOW as u64);
+    world.svm.set_account(holder, holder_account).unwrap();
+}
+
+fn open_holder_ix(payer: &Address, mint: &Address, owner: &Address) -> Instruction {
+    let tamtry = id(TAMTRY);
+    let mut data = disc("open_holder").to_vec();
+    data.extend_from_slice(owner.as_ref());
+    Instruction {
+        program_id: tamtry,
+        accounts: vec![
+            AccountMeta::new(*payer, true),
+            AccountMeta::new_readonly(pda(&tamtry, &[b"pool", mint.as_ref()]), false),
+            AccountMeta::new_readonly(*mint, false),
+            AccountMeta::new(pda(&tamtry, &[b"holder", mint.as_ref(), owner.as_ref()]), false),
+            AccountMeta::new_readonly(id(SYSTEM), false),
+        ],
+        data,
+    }
+}
+
+fn create_coin_ata_ix(payer: &Address, owner: &Address, mint: &Address) -> Instruction {
+    Instruction {
+        program_id: id(ASSOCIATED_TOKEN),
+        accounts: vec![
+            AccountMeta::new(*payer, true),
+            AccountMeta::new(ata(owner, &id(TOKEN_2022), mint), false),
+            AccountMeta::new_readonly(*owner, false),
+            AccountMeta::new_readonly(*mint, false),
+            AccountMeta::new_readonly(id(SYSTEM), false),
+            AccountMeta::new_readonly(id(TOKEN_2022), false),
+        ],
+        data: vec![1],
+    }
+}
+
+/// Token-2022 `transfer_checked` with the accounts the Tamtry hook needs.
+fn coin_transfer_ix(from_owner: &Address, to_owner: &Address, mint: &Address, amount: u64) -> Instruction {
+    let tamtry = id(TAMTRY);
+    let token_2022 = id(TOKEN_2022);
+    let mut data = vec![12u8];
+    data.extend_from_slice(&amount.to_le_bytes());
+    data.push(6);
+    Instruction {
+        program_id: token_2022,
+        accounts: vec![
+            AccountMeta::new(ata(from_owner, &token_2022, mint), false),
+            AccountMeta::new_readonly(*mint, false),
+            AccountMeta::new(ata(to_owner, &token_2022, mint), false),
+            AccountMeta::new_readonly(*from_owner, true),
+            AccountMeta::new_readonly(pda(&tamtry, &[b"extra-account-metas", mint.as_ref()]), false),
+            AccountMeta::new(pda(&tamtry, &[b"holder", mint.as_ref(), from_owner.as_ref()]), false),
+            AccountMeta::new(pda(&tamtry, &[b"holder", mint.as_ref(), to_owner.as_ref()]), false),
+            AccountMeta::new(pda(&tamtry, &[b"pool", mint.as_ref()]), false),
+            AccountMeta::new_readonly(id(SYSTEM), false),
+            AccountMeta::new_readonly(tamtry, false),
+        ],
+        data,
+    }
+}
+
+fn coin_burn_ix(owner: &Address, mint: &Address, amount: u64) -> Instruction {
+    let mut data = vec![15u8];
+    data.extend_from_slice(&amount.to_le_bytes());
+    data.push(6);
+    Instruction {
+        program_id: id(TOKEN_2022),
+        accounts: vec![
+            AccountMeta::new(ata(owner, &id(TOKEN_2022), mint), false),
+            AccountMeta::new(*mint, false),
+            AccountMeta::new_readonly(*owner, true),
+        ],
+        data,
+    }
+}
+
+fn sync_holder_ix(mint: &Address, owner: &Address) -> Instruction {
+    let tamtry = id(TAMTRY);
+    let mut data = disc("sync_holder").to_vec();
+    data.extend_from_slice(owner.as_ref());
+    Instruction {
+        program_id: tamtry,
+        accounts: vec![
+            AccountMeta::new(pda(&tamtry, &[b"pool", mint.as_ref()]), false),
+            AccountMeta::new_readonly(*mint, false),
+            AccountMeta::new(pda(&tamtry, &[b"holder", mint.as_ref(), owner.as_ref()]), false),
+            AccountMeta::new_readonly(ata(owner, &id(TOKEN_2022), mint), false),
+        ],
+        data,
+    }
+}
+
+/// Hook transfers, 1-atom dust, a direct burn, and `sync_holder` on the real
+/// Token-2022 program. The holder record must track the coin account.
+///
+/// Coins are seeded by editing accounts because `swap` cannot run: Tamtry is
+/// its own transfer-hook program, and Tamtry -> Token-2022 -> Tamtry is a
+/// re-entrant CPI that the Solana runtime refuses. See SECURITY_REVIEW.md.
+#[test]
+fn holder_books_follow_transfers_dust_and_burns() {
+    let mut world = boot();
+    let mint = launch_ok_coin(&mut world);
+    let creator = world.creator.insecure_clone();
+    let friend = Keypair::new();
+    world.svm.airdrop(&friend.pubkey(), 1_000_000_000).unwrap();
+
+    let bought = 50_000_000_000u64;
+    seed_holder(&mut world, &mint, &creator, bought);
+    assert_eq!(coin_balance(&world, &creator.pubkey(), &mint), bought);
+    let view = holder_view(&world, &mint, &creator.pubkey());
+    assert_eq!(view.balance, bought);
+    assert_eq!(view.hold_since, NOW);
+
+    send_ok(
+        &mut world,
+        &[&creator],
+        vec![
+            create_coin_ata_ix(&creator.pubkey(), &friend.pubkey(), &mint),
+            open_holder_ix(&creator.pubkey(), &mint, &friend.pubkey()),
+        ],
+    );
+    let gift = bought / 4;
+    send_ok(
+        &mut world,
+        &[&creator],
+        vec![coin_transfer_ix(&creator.pubkey(), &friend.pubkey(), &mint, gift)],
+    );
+    let creator_view = holder_view(&world, &mint, &creator.pubkey());
+    let friend_view = holder_view(&world, &mint, &friend.pubkey());
+    assert_eq!(creator_view.balance, coin_balance(&world, &creator.pubkey(), &mint));
+    assert_eq!(creator_view.hold_since, NOW);
+    assert_eq!(friend_view.balance, gift);
+    assert_eq!(friend_view.balance, coin_balance(&world, &friend.pubkey(), &mint));
+
+    // M4: 31 days later, 1-atom transfers do not reset the creator's clock.
+    let later = NOW + 31 * 86_400;
+    set_now(&mut world, later);
+    for _ in 0..3 {
+        send_ok(
+            &mut world,
+            &[&friend],
+            vec![coin_transfer_ix(&friend.pubkey(), &creator.pubkey(), &mint, 1)],
+        );
+    }
+    let creator_view = holder_view(&world, &mint, &creator.pubkey());
+    assert_eq!(creator_view.hold_since, NOW);
+    assert_eq!(creator_view.weight_bps, 20_000);
+    assert_eq!(creator_view.balance, coin_balance(&world, &creator.pubkey(), &mint));
+
+    // L1: a direct burn skips the hook. Anyone can reconcile the record.
+    let held = coin_balance(&world, &creator.pubkey(), &mint);
+    let burned = held / 2;
+    send_ok(&mut world, &[&creator], vec![coin_burn_ix(&creator.pubkey(), &mint, burned)]);
+    assert_eq!(holder_view(&world, &mint, &creator.pubkey()).balance, held);
+    send_ok(&mut world, &[&friend], vec![sync_holder_ix(&mint, &creator.pubkey())]);
+    let creator_view = holder_view(&world, &mint, &creator.pubkey());
+    assert_eq!(creator_view.balance, held - burned);
+    assert_eq!(creator_view.hold_since, NOW);
+
+    // Burn again, then transfer: the hook reconciles the stale sender first.
+    send_ok(&mut world, &[&creator], vec![coin_burn_ix(&creator.pubkey(), &mint, 10)]);
+    send_ok(
+        &mut world,
+        &[&creator],
+        vec![coin_transfer_ix(&creator.pubkey(), &friend.pubkey(), &mint, 5)],
+    );
+    assert_eq!(
+        holder_view(&world, &mint, &creator.pubkey()).balance,
+        coin_balance(&world, &creator.pubkey(), &mint)
+    );
+    assert_eq!(
+        holder_view(&world, &mint, &friend.pubkey()).balance,
+        coin_balance(&world, &friend.pubkey(), &mint)
+    );
+}

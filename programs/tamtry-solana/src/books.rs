@@ -55,7 +55,8 @@ pub struct CrankQuote {
 
 #[derive(Clone, Copy)]
 enum Kind {
-    /// Balance went up. Settle, then start the hold clock over at 1x.
+    /// Balance went up. Settle, then move the hold start to the
+    /// balance-weighted average of the old start and now.
     Increase,
     /// Balance went down but not to zero. Clock stays. Weight is refreshed.
     Decrease,
@@ -222,8 +223,14 @@ fn checkpoint(
             if new_balance < holder.balance {
                 return Err(BookError::Overflow);
             }
-            let since = clock_after_balance_increase(now);
-            set_position(pool, holder, new_balance, hold_weight_bps(0), since)
+            let old_elapsed = if holder.balance == 0 {
+                0
+            } else {
+                elapsed_secs(holder.hold_since, now)
+            };
+            let (since, elapsed) =
+                clock_after_balance_increase(holder.balance, old_elapsed, new_balance, now);
+            set_position(pool, holder, new_balance, hold_weight_bps(elapsed), since)
         }
         Kind::Decrease | Kind::Refresh => {
             if new_balance == 0 {
@@ -236,17 +243,61 @@ fn checkpoint(
     }
 }
 
+/// Reconcile the recorded balance with the holder's coin account.
+///
+/// Every transfer runs the hook, so the two only drift when coins leave the
+/// account without a transfer: a direct Token-2022 burn. The burn time is not
+/// known, so the burned coins earn nothing since the last checkpoint. Their
+/// share of the index is handed back to the holder pot as unallocated quote and
+/// is paid out to the remaining holders with the next fee. Ghost weight is
+/// removed from `holder_weighted` at the same time.
 fn sync(pool: &mut PoolBooks, holder: &mut HolderBooks, ata: u64, now: i64) -> BookResult<()> {
     if ata == holder.balance {
         return Ok(());
     }
     if ata > holder.balance {
-        checkpoint(pool, holder, ata, now, Kind::Increase)
-    } else if ata == 0 {
-        checkpoint(pool, holder, 0, now, Kind::Clear)
-    } else {
-        checkpoint(pool, holder, ata, now, Kind::Decrease)
+        return checkpoint(pool, holder, ata, now, Kind::Increase);
     }
+    let full = pending_accrual(holder, pool.holder_index)?;
+    let kept_view = HolderBooks {
+        balance: ata,
+        ..holder.clone()
+    };
+    let kept = pending_accrual(&kept_view, pool.holder_index)?;
+    let forfeited = full.checked_sub(kept).ok_or(BookError::Overflow)?;
+    holder.pending = holder.pending.checked_add(kept).ok_or(BookError::Overflow)?;
+    holder.index_paid = pool.holder_index;
+    pool.holder_unallocated = pool
+        .holder_unallocated
+        .checked_add(forfeited)
+        .ok_or(BookError::Overflow)?
+        .min(pool.holder_owed);
+    if ata == 0 {
+        set_position(pool, holder, 0, 0, 0)
+    } else {
+        let since = holder.hold_since;
+        let weight = hold_weight_bps(elapsed_secs(since, now));
+        set_position(pool, holder, ata, weight, since)
+    }
+}
+
+/// Permissionless reconcile of one holder against its coin account. Lets
+/// anyone remove the ghost weight a direct burn leaves behind.
+pub fn apply_sync_holder(
+    pool: &mut PoolBooks,
+    holder: &mut HolderBooks,
+    ata_balance: u64,
+    now: i64,
+) -> BookResult<bool> {
+    if ata_balance == holder.balance {
+        return Ok(false);
+    }
+    let mut pool2 = pool.clone();
+    let mut holder2 = holder.clone();
+    sync(&mut pool2, &mut holder2, ata_balance, now)?;
+    *pool = pool2;
+    *holder = holder2;
+    Ok(true)
 }
 
 fn credit_holder(pool: &mut PoolBooks, fee: u64) -> BookResult<()> {
@@ -516,11 +567,8 @@ pub fn apply_claim_creator(pool: &mut PoolBooks, is_creator: bool) -> BookResult
     Ok(pay)
 }
 
-/// Move `amount` of a coin between two owners.
-/// A decrease keeps the sender's clock. An increase settles the recipient,
-/// then starts their clock at 1x. The recipient does not copy `hold_since`.
-/// Same-owner and zero amounts do not write. Non-holder sides are ignored.
-/// Reserves and fee buckets are not touched.
+/// Test helper: a transfer where both recorded balances match the accounts.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn apply_holder_transfer(
     pool: &mut PoolBooks,
@@ -535,37 +583,82 @@ pub fn apply_holder_transfer(
     if same_owner || amount == 0 {
         return Ok(());
     }
+    let sender_side = if sender_is_holder {
+        Some(TransferSide {
+            books: sender,
+            before: None,
+        })
+    } else {
+        None
+    };
+    let recipient_side = if recipient_is_holder {
+        Some(TransferSide {
+            books: recipient,
+            before: None,
+        })
+    } else {
+        None
+    };
+    apply_hook_transfer(pool, sender_side, recipient_side, amount, now)
+}
+
+/// One side of a hook transfer. `before` is the coin account balance before
+/// this transfer, read from the token account. `None` trusts the record.
+pub struct TransferSide<'a> {
+    pub books: &'a mut HolderBooks,
+    pub before: Option<u64>,
+}
+
+/// Move `amount` of a coin out of `sender` and into `recipient`.
+/// Each side is first reconciled with its token account (see `sync`).
+/// A decrease keeps the sender's clock. An increase settles the recipient and
+/// moves their hold start to the balance-weighted average of the old start and
+/// now; the recipient does not copy the sender's clock.
+/// Reserves and fee buckets are not touched. All or nothing.
+pub fn apply_hook_transfer(
+    pool: &mut PoolBooks,
+    sender: Option<TransferSide<'_>>,
+    recipient: Option<TransferSide<'_>>,
+    amount: u64,
+    now: i64,
+) -> BookResult<()> {
+    if amount == 0 {
+        return Ok(());
+    }
     let mut pool2 = pool.clone();
-    let mut sender2 = sender.clone();
-    let mut recipient2 = recipient.clone();
-    if sender_is_holder {
-        let new_balance = sender2.balance.saturating_sub(amount);
+    let mut sender2 = sender.as_ref().map(|s| (s.books.clone(), s.before));
+    let mut recipient2 = recipient.as_ref().map(|s| (s.books.clone(), s.before));
+    if let Some((books, before)) = sender2.as_mut() {
+        if let Some(before) = *before {
+            sync(&mut pool2, books, before, now)?;
+        }
+        let new_balance = books
+            .balance
+            .checked_sub(amount)
+            .ok_or(BookError::InsufficientBalance)?;
         let kind = if new_balance == 0 {
             Kind::Clear
         } else {
             Kind::Decrease
         };
-        checkpoint(&mut pool2, &mut sender2, new_balance, now, kind)?;
+        checkpoint(&mut pool2, books, new_balance, now, kind)?;
     }
-    if recipient_is_holder {
-        let new_balance = recipient2
+    if let Some((books, before)) = recipient2.as_mut() {
+        if let Some(before) = *before {
+            sync(&mut pool2, books, before, now)?;
+        }
+        let new_balance = books
             .balance
             .checked_add(amount)
             .ok_or(BookError::Overflow)?;
-        checkpoint(
-            &mut pool2,
-            &mut recipient2,
-            new_balance,
-            now,
-            Kind::Increase,
-        )?;
+        checkpoint(&mut pool2, books, new_balance, now, Kind::Increase)?;
     }
     *pool = pool2;
-    if sender_is_holder {
-        *sender = sender2;
+    if let (Some(side), Some((books, _))) = (sender, sender2) {
+        *side.books = books;
     }
-    if recipient_is_holder {
-        *recipient = recipient2;
+    if let (Some(side), Some((books, _))) = (recipient, recipient2) {
+        *side.books = books;
     }
     Ok(())
 }
@@ -815,29 +908,29 @@ mod tests {
         assert_eq!(large.pending, 0);
         solvent(&pool, &[&dust, &large, &other]);
 
-        // Dust holder buys a much larger bag. The clock resets to 1x before
-        // this swap's holder fee is shared, including against the 2x wallet.
+        // Dust holder buys a much larger bag. The balance-weighted clock lands
+        // close to 1x before this swap's holder fee is shared, including
+        // against the 2x wallet. Aged dust cannot lift a large buy to 2x.
         let dust_pending_settled = dust.pending;
         buy_at(&mut pool, &mut dust, 20_000_000, 1, t30).unwrap();
-        assert_eq!(dust.weight_bps, WEIGHT_ONE_BPS);
-        assert_eq!(dust.hold_since, t30);
+        assert!(dust.weight_bps < WEIGHT_ONE_BPS + 100, "{}", dust.weight_bps);
+        assert!(dust.hold_since > t0 && dust.hold_since < t30);
         assert!(dust.pending >= dust_pending_settled);
-        assert_eq!(
-            shares(dust.balance, dust.weight_bps).unwrap(),
-            u128::from(dust.balance) * u128::from(WEIGHT_ONE_BPS)
-        );
         assert_eq!(large.weight_bps, WEIGHT_TWO_BPS);
 
         let dust_before = pending_accrual(&dust, pool.holder_index).unwrap();
         let large_before = pending_accrual(&large, pool.holder_index).unwrap();
         let owed_before = pool.holder_owed;
+        let carried = pool.holder_unallocated;
         apply_buy(&mut pool, &mut other, 1_000_000, 1, t30, 0).unwrap();
         let minted = pool.holder_owed - owed_before;
         let gain_dust = pending_accrual(&dust, pool.holder_index).unwrap() - dust_before;
         let gain_large = pending_accrual(&large, pool.holder_index).unwrap() - large_before;
         let gain_other = pending_accrual(&other, pool.holder_index).unwrap();
         let gain_sum = u128::from(gain_dust) + u128::from(gain_large) + u128::from(gain_other);
-        assert!(gain_sum <= u128::from(minted));
+        // The index step also carries earlier unallocated dust, and each
+        // position's floor can round one atom up across the step.
+        assert!(gain_sum <= u128::from(minted) + u128::from(carried) + 2);
         assert!(gain_dust > 0 && gain_large > 0);
         // Per coin, the untouched 2x position beats the reset 1x position.
         assert!(
@@ -859,8 +952,9 @@ mod tests {
         assert!(pool.holder_owed >= large_still);
         let paid_large = claim_at(&mut pool, &mut large, t30).unwrap();
         let paid_other = claim_at(&mut pool, &mut other, t30).unwrap();
-        assert_eq!(paid_large, large_right);
-        assert_eq!(paid_other, other_right);
+        // The last claim can lose one phantom atom of index rounding.
+        assert!(paid_large <= large_right && paid_large + 1 >= large_right);
+        assert!(paid_other <= other_right && paid_other + 1 >= other_right);
         assert_eq!(dust.pending, 0);
         assert_eq!(large.pending, 0);
         assert_eq!(other.pending, 0);
@@ -870,7 +964,7 @@ mod tests {
     }
 
     #[test]
-    fn spec_adding_balance_resets_the_hold_clock() {
+    fn spec_adding_balance_averages_the_hold_clock() {
         let mut pool = PoolBooks::fresh(80_000_000, 80_000_000);
         let mut holder = HolderBooks::default();
         let t0 = 1_700_000_000i64;
@@ -882,9 +976,15 @@ mod tests {
         assert_eq!(holder.weight_bps, WEIGHT_ONE_BPS);
         let accrued = unclaimed(&pool, &holder).unwrap();
         assert!(accrued > 0);
+        let old_balance = holder.balance;
         buy_at(&mut pool, &mut holder, 4_000_000, 1, t30).unwrap();
-        assert_eq!(holder.hold_since, t30);
-        assert_eq!(holder.weight_bps, WEIGHT_ONE_BPS);
+        // Old coins keep 30 days, new coins bring 0: the start is the
+        // balance-weighted average, rounded toward the holder by at most 1 s.
+        let held = (u128::from(old_balance) * u128::from(HOLD_MONTH_SECS))
+            .div_ceil(u128::from(holder.balance)) as u64;
+        assert_eq!(holder.hold_since, t30 - held as i64);
+        assert_eq!(holder.weight_bps, hold_weight_bps(held));
+        assert!(holder.weight_bps > WEIGHT_ONE_BPS && holder.weight_bps < WEIGHT_TWO_BPS);
         assert!(holder.pending >= accrued);
         // A partial sell does not start the clock over.
         let since = holder.hold_since;
@@ -904,16 +1004,18 @@ mod tests {
         let bought = apply_buy(&mut pool, &mut sender, 2_000_000, 1, t0, 0).unwrap();
         let moved = sender.balance;
         let t30 = t0 + i64::try_from(HOLD_MONTH_SECS).unwrap();
-        // Sender's ATA is empty. The next checkpoint clears their clock and
-        // keeps only quote already accrued. It does not hand the clock over.
+        // The whole bag moves through the hook. The sender keeps only quote
+        // already accrued. The clock does not move with the coins.
         let accrued = unclaimed(&pool, &sender).unwrap();
+        apply_holder_transfer(&mut pool, &mut sender, &mut recipient, moved, t30, false, true, true)
+            .unwrap();
         let paid = apply_claim_holder(&mut pool, &mut sender, t30, 0).unwrap();
         assert_eq!(paid, accrued);
         assert_eq!(sender.balance, 0);
         assert_eq!(sender.hold_since, 0);
         assert_eq!(sender.weight_bps, 0);
-        // Recipient's first settling trade starts the clock now, at 1x.
-        // A zero claim does not land, so the sell is the checkpoint that commits.
+        // Recipient had nothing, so their clock starts now, at 1x.
+        assert_eq!(recipient.hold_since, t30);
         let half = moved / 2;
         apply_sell(&mut pool, &mut recipient, half, 1, t30, moved).unwrap();
         assert_eq!(recipient.balance, moved - half);
@@ -1169,7 +1271,7 @@ mod tests {
     }
 
     #[test]
-    fn transfer_settles_the_recipient_then_resets_to_one_x() {
+    fn transfer_settles_the_recipient_then_averages_the_clock() {
         let mut pool = PoolBooks::fresh(50_000_000, 50_000_000);
         let mut sender = HolderBooks::default();
         let mut recipient = HolderBooks::default();
@@ -1181,6 +1283,7 @@ mod tests {
         assert!(accrued > 0);
         let since = recipient.hold_since;
         let moved = sender.balance / 3;
+        let old_balance = recipient.balance;
         apply_holder_transfer(
             &mut pool,
             &mut sender,
@@ -1194,9 +1297,11 @@ mod tests {
         .unwrap();
         assert!(recipient.pending >= accrued);
         assert_eq!(unclaimed(&pool, &recipient).unwrap(), accrued);
-        assert_eq!(recipient.hold_since, t30);
+        let held = (u128::from(old_balance) * u128::from(HOLD_MONTH_SECS))
+            .div_ceil(u128::from(old_balance + moved)) as u64;
+        assert_eq!(recipient.hold_since, t30 - held as i64);
         assert_ne!(recipient.hold_since, since);
-        assert_eq!(recipient.weight_bps, WEIGHT_ONE_BPS);
+        assert_eq!(recipient.weight_bps, hold_weight_bps(held));
         assert_eq!(sender.hold_since, t0);
         // Index rounding can show one phantom atom. A claim drops it.
         at_most_one_phantom(&pool, &[&sender, &recipient]);
@@ -1277,12 +1382,32 @@ mod tests {
         .unwrap();
         assert_eq!(sender, same);
         assert_eq!(recipient.balance, 0);
+        // A shortfall against the record is refused and changes nothing. The
+        // hook always passes the real pre-transfer balance, so it reconciles
+        // first and never reaches this.
         let tracked = sender.balance;
+        let pool_before = pool.clone();
+        assert_eq!(
+            apply_holder_transfer(
+                &mut pool,
+                &mut sender,
+                &mut recipient,
+                tracked + 10,
+                t0 + 6,
+                false,
+                true,
+                true,
+            ),
+            Err(BookError::InsufficientBalance)
+        );
+        assert_eq!(pool, pool_before);
+        assert_eq!(sender, same);
+        assert_eq!(recipient.balance, 0);
         apply_holder_transfer(
             &mut pool,
             &mut sender,
             &mut recipient,
-            tracked + 10,
+            tracked,
             t0 + 6,
             false,
             true,
@@ -1291,7 +1416,7 @@ mod tests {
         .unwrap();
         assert_eq!(sender.balance, 0);
         assert_eq!(sender.hold_since, 0);
-        assert_eq!(recipient.balance, tracked + 10);
+        assert_eq!(recipient.balance, tracked);
         assert_eq!(recipient.hold_since, t0 + 6);
         assert_eq!(recipient.weight_bps, WEIGHT_ONE_BPS);
         assert_eq!(pool.protocol_owed, protocol);
@@ -1341,5 +1466,141 @@ mod tests {
             return part == 0;
         }
         u128::from(part) * 100 <= u128::from(fee) * 40
+    }
+
+    /// M4: before the fix, any incoming transfer reset the recipient to 1x,
+    /// so anyone could grief a long-term holder with 1-atom transfers.
+    #[test]
+    fn dust_cannot_reset_a_long_holders_clock() {
+        let mut pool = PoolBooks::fresh(50_000_000, 50_000_000);
+        let mut whale = HolderBooks::default();
+        let mut griefer = HolderBooks::default();
+        let t0 = 1_700_000_000i64;
+        apply_buy(&mut pool, &mut whale, 5_000_000, 1, t0, 0).unwrap();
+        apply_buy(&mut pool, &mut griefer, 1_000_000, 1, t0, 0).unwrap();
+        let later = t0 + i64::try_from(HOLD_MONTH_SECS).unwrap() + 86_400;
+        for step in 0..100 {
+            apply_holder_transfer(&mut pool, &mut griefer, &mut whale, 1, later + step, false, true, true)
+                .unwrap();
+        }
+        assert_eq!(whale.hold_since, t0);
+        assert_eq!(whale.weight_bps, WEIGHT_TWO_BPS);
+        at_most_one_phantom(&pool, &[&whale, &griefer]);
+    }
+
+    #[test]
+    fn a_gift_moves_the_clock_in_proportion_and_never_forward() {
+        let mut pool = PoolBooks::fresh(50_000_000, 50_000_000);
+        let mut a = HolderBooks::default();
+        let mut b = HolderBooks::default();
+        let t0 = 1_700_000_000i64;
+        apply_buy(&mut pool, &mut a, 2_000_000, 1, t0, 0).unwrap();
+        apply_buy(&mut pool, &mut b, 2_000_000, 1, t0 + 100, 0).unwrap();
+        for wait in [0i64, 1, 59, 3_600, 86_400, 40 * 86_400] {
+            let now = t0 + 100 + wait;
+            let held_before = u64::try_from(now - a.hold_since).unwrap();
+            let gift = (b.balance / 7).max(1);
+            let old = a.balance;
+            apply_holder_transfer(&mut pool, &mut b, &mut a, gift, now, false, true, true).unwrap();
+            let held_after = u64::try_from(now - a.hold_since).unwrap();
+            assert!(held_after <= held_before);
+            let expected = (u128::from(old) * u128::from(held_before))
+                .div_ceil(u128::from(a.balance)) as u64;
+            assert_eq!(held_after, expected);
+            assert_eq!(a.weight_bps, hold_weight_bps(held_after));
+            at_most_one_phantom(&pool, &[&a, &b]);
+        }
+    }
+
+    /// L1: a direct Token-2022 burn skips the hook. Reconciling against the
+    /// coin account removes the ghost weight and returns the burned coins'
+    /// accrual since the last checkpoint to the pot.
+    #[test]
+    fn direct_burn_is_reconciled_and_its_accrual_returned_to_the_pot() {
+        let mut pool = PoolBooks::fresh(50_000_000, 50_000_000);
+        let mut burner = HolderBooks::default();
+        let mut other = HolderBooks::default();
+        let mut trader = HolderBooks::default();
+        let t0 = 1_700_000_000i64;
+        apply_buy(&mut pool, &mut burner, 2_000_000, 1, t0, 0).unwrap();
+        apply_buy(&mut pool, &mut other, 2_000_000, 1, t0, 0).unwrap();
+        let checkpoint_pending = burner.pending;
+        // Burner burns three quarters of the bag outside the program.
+        let ata = burner.balance / 4;
+        // Fees keep arriving while the record is stale.
+        apply_buy(&mut pool, &mut trader, 3_000_000, 1, t0 + 10, 0).unwrap();
+        let ghost = pending_accrual(&burner, pool.holder_index).unwrap();
+        let kept_view = HolderBooks {
+            balance: ata,
+            ..burner.clone()
+        };
+        let kept = pending_accrual(&kept_view, pool.holder_index).unwrap();
+        assert!(ghost > kept);
+        let unallocated = pool.holder_unallocated;
+        let owed = pool.holder_owed;
+
+        assert!(apply_sync_holder(&mut pool, &mut burner, ata, t0 + 20).unwrap());
+        assert_eq!(burner.balance, ata);
+        assert_eq!(burner.pending, checkpoint_pending + kept);
+        assert_eq!(pool.holder_unallocated, unallocated + (ghost - kept));
+        assert_eq!(pool.holder_owed, owed);
+        assert_eq!(
+            pool.holder_weighted,
+            shares(burner.balance, burner.weight_bps).unwrap()
+                + shares(other.balance, other.weight_bps).unwrap()
+                + shares(trader.balance, trader.weight_bps).unwrap()
+        );
+        at_most_one_phantom(&pool, &[&burner, &other, &trader]);
+        // Matching record: nothing to do.
+        let before = (pool.clone(), burner.clone());
+        assert!(!apply_sync_holder(&mut pool, &mut burner, ata, t0 + 30).unwrap());
+        assert_eq!((pool.clone(), burner.clone()), before);
+        // The next fee hands the forfeited quote to the remaining holders.
+        let other_before = unclaimed(&pool, &other).unwrap();
+        let trader_coins = trader.balance;
+        apply_buy(&mut pool, &mut trader, 1_000_000, 1, t0 + 40, trader_coins).unwrap();
+        assert!(unclaimed(&pool, &other).unwrap() > other_before);
+        at_most_one_phantom(&pool, &[&burner, &other, &trader]);
+        // A full burn clears the position.
+        assert!(apply_sync_holder(&mut pool, &mut burner, 0, t0 + 50).unwrap());
+        assert_eq!(burner.balance, 0);
+        assert_eq!(burner.weight_bps, 0);
+        assert_eq!(burner.hold_since, 0);
+        at_most_one_phantom(&pool, &[&burner, &other, &trader]);
+    }
+
+    /// The hook passes the real pre-transfer balances. A stale sender record
+    /// (after a burn) is reconciled first instead of keeping ghost weight.
+    #[test]
+    fn hook_transfer_reconciles_a_stale_sender_first() {
+        let mut pool = PoolBooks::fresh(50_000_000, 50_000_000);
+        let mut sender = HolderBooks::default();
+        let mut recipient = HolderBooks::default();
+        let t0 = 1_700_000_000i64;
+        apply_buy(&mut pool, &mut sender, 2_000_000, 1, t0, 0).unwrap();
+        let actual = sender.balance / 2;
+        let amount = actual / 2;
+        apply_hook_transfer(
+            &mut pool,
+            Some(TransferSide {
+                books: &mut sender,
+                before: Some(actual),
+            }),
+            Some(TransferSide {
+                books: &mut recipient,
+                before: Some(0),
+            }),
+            amount,
+            t0 + 5,
+        )
+        .unwrap();
+        assert_eq!(sender.balance, actual - amount);
+        assert_eq!(recipient.balance, amount);
+        assert_eq!(
+            pool.holder_weighted,
+            shares(sender.balance, sender.weight_bps).unwrap()
+                + shares(recipient.balance, recipient.weight_bps).unwrap()
+        );
+        at_most_one_phantom(&pool, &[&sender, &recipient]);
     }
 }

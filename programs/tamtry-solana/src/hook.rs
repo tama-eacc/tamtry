@@ -20,7 +20,7 @@ use spl_tlv_account_resolution::state::ExtraAccountMetaList;
 use spl_transfer_hook_interface::get_extra_account_metas_address;
 use spl_transfer_hook_interface::instruction::{ExecuteInstruction, TransferHookInstruction};
 
-use crate::books::{apply_holder_transfer, HolderBooks, PoolBooks};
+use crate::books::{apply_hook_transfer, HolderBooks, PoolBooks, TransferSide};
 use crate::error::LaunchError;
 use crate::rules::WEIGHT_ONE_BPS;
 use crate::state::{Holder, Pool};
@@ -178,8 +178,8 @@ pub fn holder_slot(
 
 /// Neutral record: no coins, no pending quote, checkpoint at the pool's current
 /// index, weight 1×. `hold_since` stays 0 because the position is empty. Elapsed
-/// time from that start is also 1×, and the first incoming transfer resets the
-/// clock the same way the hook resets a record it created itself.
+/// time from that start is also 1×, and the first incoming transfer starts the
+/// clock at that moment, the same as for a record the hook created itself.
 pub fn neutral_holder(owner: Pubkey, mint: Pubkey, bump: u8, holder_index: u128) -> Holder {
     Holder {
         owner,
@@ -297,8 +297,8 @@ pub fn process(program_id: &Pubkey, accounts: &[AccountInfo], data: &[u8]) -> Re
         LaunchError::BadHookAccounts
     );
 
-    let (source_owner, source_mint, source_flag) = read_token(source)?;
-    let (dest_owner, dest_mint, dest_flag) = read_token(destination)?;
+    let (source_owner, source_mint, source_flag, source_amount) = read_token(source)?;
+    let (dest_owner, dest_mint, dest_flag, dest_amount) = read_token(destination)?;
     let mint_key = mint_ai.key();
     require!(
         source_mint == mint_key && dest_mint == mint_key,
@@ -341,27 +341,37 @@ pub fn process(program_id: &Pubkey, accounts: &[AccountInfo], data: &[u8]) -> Re
     if !hook_writes(source_flag, dest_flag, pool.busy)? {
         return Ok(());
     }
-    // One record per owner. Writing both aliases would reset the clock.
-    if amount == 0 || source_owner == dest_owner || source_holder.key() == dest_holder.key() {
+    if amount == 0 {
         return Ok(());
     }
 
-    let source_is_holder = counts_as_holder(
-        &source.key(),
-        &source_owner,
-        &pool.coin_vault,
-        &pool_pda,
-        program_id,
-        &config_pda,
-    );
-    let dest_is_holder = counts_as_holder(
-        &destination.key(),
-        &dest_owner,
-        &pool.coin_vault,
-        &pool_pda,
-        program_id,
-        &config_pda,
-    );
+    // Only the owner's associated token account counts. The holder record then
+    // mirrors exactly one token account, so it can be reconciled with that
+    // account's balance (a direct burn does not run this hook).
+    let source_is_holder = is_owner_ata(&source.key(), &source_owner, &mint_key)
+        && counts_as_holder(
+            &source.key(),
+            &source_owner,
+            &pool.coin_vault,
+            &pool_pda,
+            program_id,
+            &config_pda,
+        );
+    let dest_is_holder = is_owner_ata(&destination.key(), &dest_owner, &mint_key)
+        && counts_as_holder(
+            &destination.key(),
+            &dest_owner,
+            &pool.coin_vault,
+            &pool_pda,
+            program_id,
+            &config_pda,
+        );
+    // One record per owner. When both sides are the same record (a transfer
+    // into the same account), nothing changes. A same-owner move between the
+    // associated account and another account changes only one side.
+    if source_holder.key() == dest_holder.key() && source_is_holder == dest_is_holder {
+        return Ok(());
+    }
 
     let mut sender_record = if source_is_holder {
         load_holder(source_holder, source_owner, mint_key, source_bump)?
@@ -385,6 +395,15 @@ pub fn process(program_id: &Pubkey, accounts: &[AccountInfo], data: &[u8]) -> Re
         None
     };
 
+    // The token program runs the hook after it moved the coins, so the
+    // pre-transfer balances are recovered from the post-transfer ones.
+    let source_before = source_amount
+        .checked_add(amount)
+        .ok_or_else(|| error!(LaunchError::Overflow))?;
+    let dest_before = dest_amount
+        .checked_sub(amount)
+        .ok_or_else(|| error!(LaunchError::BadHookAccounts))?;
+
     let mut pool_books = PoolBooks::load(&pool);
     let mut sender_books = sender_record
         .as_ref()
@@ -398,17 +417,24 @@ pub fn process(program_id: &Pubkey, accounts: &[AccountInfo], data: &[u8]) -> Re
     let before_sender = sender_books.clone();
     let before_recipient = recipient_books.clone();
     let now = Clock::get()?.unix_timestamp;
-    apply_holder_transfer(
-        &mut pool_books,
-        &mut sender_books,
-        &mut recipient_books,
-        amount,
-        now,
-        false,
-        sender_record.is_some(),
-        recipient_record.is_some(),
-    )
-    .map_err(crate::map_book)?;
+    let sender_side = if sender_record.is_some() {
+        Some(TransferSide {
+            books: &mut sender_books,
+            before: Some(source_before),
+        })
+    } else {
+        None
+    };
+    let recipient_side = if recipient_record.is_some() {
+        Some(TransferSide {
+            books: &mut recipient_books,
+            before: Some(dest_before),
+        })
+    } else {
+        None
+    };
+    apply_hook_transfer(&mut pool_books, sender_side, recipient_side, amount, now)
+        .map_err(crate::map_book)?;
 
     if let Some(holder) = sender_record.as_mut() {
         if sender_books != before_sender {
@@ -430,7 +456,39 @@ pub fn process(program_id: &Pubkey, accounts: &[AccountInfo], data: &[u8]) -> Re
     Ok(())
 }
 
-fn read_token(account: &AccountInfo) -> Result<(Pubkey, Pubkey, bool)> {
+/// True when `account` is the owner's associated Token-2022 account for `mint`.
+pub fn is_owner_ata(account: &Pubkey, owner: &Pubkey, mint: &Pubkey) -> bool {
+    let (ata, _) = Pubkey::find_program_address(
+        &[
+            owner.as_ref(),
+            anchor_spl::token_2022::ID.as_ref(),
+            mint.as_ref(),
+        ],
+        &anchor_spl::associated_token::ID,
+    );
+    *account == ata
+}
+
+/// Balance of a holder's coin account for `sync_holder`. A closed account (an
+/// empty system account) is zero. Anything else must be a Token-2022 account
+/// of `mint` owned by `owner`.
+pub fn coin_account_balance(account: &AccountInfo, owner: &Pubkey, mint: &Pubkey) -> Result<u64> {
+    if *account.owner == system_program::ID && account.data_is_empty() {
+        return Ok(0);
+    }
+    require!(
+        *account.owner == anchor_spl::token_2022::ID,
+        LaunchError::BadHookAccounts
+    );
+    let (token_owner, token_mint, _, amount) = read_token(account)?;
+    require!(
+        token_owner == *owner && token_mint == *mint,
+        LaunchError::BadHookAccounts
+    );
+    Ok(amount)
+}
+
+fn read_token(account: &AccountInfo) -> Result<(Pubkey, Pubkey, bool, u64)> {
     let data = account.try_borrow_data()?;
     let state = PodStateWithExtensions::<PodAccount>::unpack(&data)
         .map_err(|_| error!(LaunchError::BadHookAccounts))?;
@@ -438,7 +496,12 @@ fn read_token(account: &AccountInfo) -> Result<(Pubkey, Pubkey, bool)> {
         .get_extension::<TransferHookAccount>()
         .map(|ext| bool::from(ext.transferring))
         .unwrap_or(false);
-    Ok((state.base.owner, state.base.mint, flag))
+    Ok((
+        state.base.owner,
+        state.base.mint,
+        flag,
+        u64::from(state.base.amount),
+    ))
 }
 
 fn read_hook_program(mint_ai: &AccountInfo) -> Result<Pubkey> {

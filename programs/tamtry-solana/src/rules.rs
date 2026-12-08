@@ -71,6 +71,7 @@ pub const PROGRAM_INSTRUCTIONS: &[&str] = &[
     "revoke_operator",
     "rotate_operator",
     "apply_operator",
+    "sync_holder",
 ];
 
 const _: () = assert!(SPLIT_PROTOCOL + SPLIT_CREATOR + SPLIT_HOLDER + SPLIT_BUYBACK == 100);
@@ -458,9 +459,30 @@ pub fn hold_weight_bps(held_secs: u64) -> u64 {
     }
 }
 
-/// A balance increase settles accrued rights, then the hold clock starts over.
-pub fn clock_after_balance_increase(now: i64) -> i64 {
-    now
+/// Hold clock after a balance increase: the balance-weighted average of the
+/// old coins' hold start and `now`. The new coins bring zero hold time, so the
+/// elapsed time is scaled by `old_balance / new_balance`, rounded down. Dust
+/// barely moves a large holder's clock, and a small aged bag topped up with a
+/// large buy ends up close to 1x. The scaled time rounds up, so a stream of
+/// 1-atom transfers cannot shave a second off the clock each time. It never
+/// exceeds `old_elapsed`. Returns the new start and its elapsed time.
+pub fn clock_after_balance_increase(
+    old_balance: u64,
+    old_elapsed: u64,
+    new_balance: u64,
+    now: i64,
+) -> (i64, u64) {
+    if new_balance == 0 || old_balance == 0 || old_elapsed == 0 {
+        return (now, 0);
+    }
+    let scaled = (u128::from(old_balance.min(new_balance)) * u128::from(old_elapsed))
+        .div_ceil(u128::from(new_balance));
+    // `scaled <= old_elapsed`, which itself came from `now - since`.
+    let elapsed = u64::try_from(scaled).unwrap_or(old_elapsed).min(old_elapsed);
+    match i64::try_from(elapsed).ok().and_then(|e| now.checked_sub(e)) {
+        Some(since) if since > 0 => (since, elapsed),
+        _ => (now, 0),
+    }
 }
 
 #[cfg(test)]
@@ -987,7 +1009,20 @@ mod tests {
         assert!(hold_weight_bps(mid) > 10_000 && hold_weight_bps(mid) < 20_000);
         assert_eq!(hold_weight_bps(HOLD_MONTH_SECS), 20_000);
         assert_eq!(hold_weight_bps(HOLD_MONTH_SECS + 10), 20_000);
-        assert_eq!(clock_after_balance_increase(50), 50);
+        assert_eq!(clock_after_balance_increase(0, 0, 10, 50), (50, 0));
+        assert_eq!(clock_after_balance_increase(10, 0, 20, 50), (50, 0));
+        // Half old, half new: half the hold time, rounded up.
+        assert_eq!(clock_after_balance_increase(10, 101, 20, 1_000), (949, 51));
+        // Dust against a large balance rounds back to the full hold time.
+        assert_eq!(
+            clock_after_balance_increase(1_000_000, 500, 1_000_001, 10_000),
+            (9_500, 500)
+        );
+        // Never more than the old hold time, whatever the inputs.
+        for (old, held, new) in [(1u64, 9u64, 1u64), (7, 3, 5), (u64::MAX, u64::from(u32::MAX), u64::MAX)] {
+            let (_, after) = clock_after_balance_increase(old, held, new, i64::MAX);
+            assert!(after <= held);
+        }
     }
 
     #[test]

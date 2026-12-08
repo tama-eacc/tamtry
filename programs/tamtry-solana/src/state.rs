@@ -77,12 +77,14 @@ pub struct Pool {
 pub struct Holder {
     pub owner: Pubkey,
     pub mint: Pubkey,
-    /// Coins this owner holds. The transfer hook updates this on every move.
-    /// `swap` and `claim_holder` read it and do not reread one token account.
+    /// Coins in this owner's associated coin account. The transfer hook
+    /// updates this on every move. `swap`, `claim_holder`, the hook, and
+    /// `sync_holder` first reconcile it with that account, so a direct burn
+    /// (which skips the hook) does not leave stale weight.
     pub balance: u64,
     /// Weight in bps from the last checkpoint. 10_000 is 1x, 20_000 is 2x.
     pub weight_bps: u64,
-    /// Unix time the hold clock started. Zero when the position is empty.
+    /// Balance-weighted start of the hold clock. Zero when the position is empty.
     pub hold_since: i64,
     pub index_paid: u128,
     /// Settled quote atoms waiting for `claim_holder`.

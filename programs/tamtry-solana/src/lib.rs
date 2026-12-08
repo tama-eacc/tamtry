@@ -23,7 +23,7 @@ mod state;
 
 use books::{
     apply_buy, apply_claim_creator, apply_claim_holder, apply_crank, apply_sell,
-    apply_withdraw_protocol, BookError, HolderBooks, PoolBooks,
+    apply_sync_holder, apply_withdraw_protocol, BookError, HolderBooks, PoolBooks,
 };
 use error::LaunchError;
 use rules::{
@@ -327,7 +327,9 @@ pub mod tamtry_solana {
         )?;
         let now = Clock::get()?.unix_timestamp;
         let coin_before = ctx.accounts.user_coin.amount;
-        let recorded = ctx.accounts.holder.balance;
+        // Reconcile against the associated account first, so coins burned
+        // outside the hook stop carrying weight before this trade.
+        let recorded = coin_before;
         let mut books = PoolBooks::load(&ctx.accounts.pool);
         let mut position = HolderBooks::load(&ctx.accounts.holder);
         let moved = match side {
@@ -438,7 +440,7 @@ pub mod tamtry_solana {
             holder_bump,
         )?;
         let now = Clock::get()?.unix_timestamp;
-        let recorded = ctx.accounts.holder.balance;
+        let recorded = ctx.accounts.user_coin.amount;
         let mut books = PoolBooks::load(&ctx.accounts.pool);
         let mut position = HolderBooks::load(&ctx.accounts.holder);
         let pay = apply_claim_holder(&mut books, &mut position, now, recorded).map_err(map_book)?;
@@ -597,6 +599,34 @@ pub mod tamtry_solana {
             ctx.accounts.quote_vault.amount,
         )?;
         ctx.accounts.pool.busy = 0;
+        Ok(())
+    }
+
+    /// Anyone may reconcile `owner`'s holder record with the balance of the
+    /// owner's associated coin account. A direct Token-2022 burn skips the
+    /// transfer hook; this removes the weight the burned coins still carried
+    /// (see `books::sync`). A closed account counts as zero. No-op when the
+    /// record already matches.
+    pub fn sync_holder(ctx: Context<SyncHolder>, owner: Pubkey) -> Result<()> {
+        require!(ctx.accounts.pool.busy == 0, LaunchError::Reentered);
+        let mint = ctx.accounts.mint.key();
+        require!(
+            ctx.accounts.holder.owner == owner && ctx.accounts.holder.mint == mint,
+            LaunchError::BadHookAccounts
+        );
+        let coin_ai = ctx.accounts.owner_coin.to_account_info();
+        require!(
+            hook::is_owner_ata(&coin_ai.key(), &owner, &mint),
+            LaunchError::BadHookAccounts
+        );
+        let balance = hook::coin_account_balance(&coin_ai, &owner, &mint)?;
+        let now = Clock::get()?.unix_timestamp;
+        let mut books = PoolBooks::load(&ctx.accounts.pool);
+        let mut position = HolderBooks::load(&ctx.accounts.holder);
+        if apply_sync_holder(&mut books, &mut position, balance, now).map_err(map_book)? {
+            books.store(&mut ctx.accounts.pool);
+            position.store(&mut ctx.accounts.holder);
+        }
         Ok(())
     }
 
@@ -1270,6 +1300,28 @@ pub struct WithdrawProtocol<'info> {
     pub quote_token_program: Interface<'info, TokenInterface>,
     pub associated_token_program: Program<'info, AssociatedToken>,
     pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
+#[instruction(owner: Pubkey)]
+pub struct SyncHolder<'info> {
+    #[account(
+        mut,
+        seeds = [b"pool", mint.key().as_ref()],
+        bump = pool.bump,
+        constraint = pool.mint == mint.key()
+    )]
+    pub pool: Account<'info, Pool>,
+    pub mint: InterfaceAccount<'info, Mint>,
+    #[account(
+        mut,
+        seeds = [b"holder", mint.key().as_ref(), owner.as_ref()],
+        bump = holder.bump
+    )]
+    pub holder: Account<'info, Holder>,
+    /// CHECK: The owner's associated coin account. The address is checked in
+    /// the instruction. It may be closed, which counts as a zero balance.
+    pub owner_coin: UncheckedAccount<'info>,
 }
 
 #[derive(Accounts)]
