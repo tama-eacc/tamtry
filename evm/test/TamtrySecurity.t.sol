@@ -120,6 +120,29 @@ contract TamtrySecurityTest is Fixture {
         assertEq(factory.operator(), operator);
     }
 
+    /// An operator that gains code after install (EIP-7702 delegation, or a
+    /// contract deployed at the address) must not turn signature checks over
+    /// to EIP-1271. Here the code approves every hash.
+    function test_operatorWithCodeStillNeedsAnEcdsaSignature() public {
+        vm.etch(operator, type(YesMan1271).runtimeCode);
+        TamtryFactory.Launch memory launch = _blank(address(weth), DEPOSIT);
+        address predicted;
+        (launch, predicted) = _grind(factory, launch, creator);
+        bytes memory junk = new bytes(65);
+        vm.prank(creator);
+        vm.expectRevert(BadAuthorization.selector);
+        factory.createCoin{value: DEPOSIT}(launch, junk);
+        bytes memory wrongKey = _sign(CAROL_KEY, factory, creator, launch, predicted);
+        vm.prank(creator);
+        vm.expectRevert(BadAuthorization.selector);
+        factory.createCoin{value: DEPOSIT}(launch, wrongKey);
+        // The real operator key still works.
+        bytes memory sig = _sign(OPERATOR_KEY, factory, creator, launch, predicted);
+        vm.prank(creator);
+        factory.createCoin{value: DEPOSIT}(launch, sig);
+        assertEq(factory.coinCount(), 1);
+    }
+
     function test_reentrancyAttemptsWithMaliciousTokensFail() public {
         ReentrantToken token = new ReentrantToken();
         token.mint(creator, 100 ether);
@@ -223,5 +246,12 @@ contract TamtrySecurityTest is Fixture {
         bytes32 digest = keccak256(abi.encodePacked("\x19\x01", domain, structHash));
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(key, digest);
         return abi.encodePacked(r, s, v);
+    }
+}
+
+/// Returns the EIP-1271 magic value for any hash and signature.
+contract YesMan1271 {
+    function isValidSignature(bytes32, bytes memory) external pure returns (bytes4) {
+        return 0x1626ba7e;
     }
 }
