@@ -16,7 +16,7 @@ Design decisions of 2026-11-13. The four items below override any older sentence
 Design decisions for the swap slice, 2026-11-13:
 
 * The holder fee from a swap that triggers a checkpoint is distributed after the trader's checkpoint. A buyer uses the weight after the transaction. A seller has already been reduced before the fee is distributed.
-* The transfer hook settles both the sender and the receiver on a transfer. A balance increase resets the clock to 1×. A balance decrease does not change the clock. The receiver does not inherit the sender's clock. `swap` and `claim_holder` read the holder record, not the stale balance of one associated token account.
+* The transfer hook settles both the sender and the receiver on a transfer. A balance increase moves the hold start to the balance-weighted average (changed 2026-12-08; it used to reset to 1×). A balance decrease does not change the clock. The receiver does not inherit the sender's clock. Since 2026-12-08 the record tracks the owner's associated coin account only, and `swap`, `claim_holder`, the hook, and `sync_holder` reconcile it with that account first (see "Holders").
 * The holder index scale is 10^18. Index dust stays in the holder pot and does not move to another share. Claims round down and the pot never goes negative.
 * One crank spends min(max_in, vault balance) in one go, or reverts. A `max_in` of 0 is rejected. A pair token with a transfer fee fails the vault check.
 
@@ -177,10 +177,15 @@ The weight used is the weight at the last checkpoint, not a weight that grows si
 The hold clock:
 
 * Starts when a balance goes from zero to non-zero.
-* Adding to the balance resets the clock to zero, after the entitlement already accrued is settled first. Dust must not be able to wait 30 days, then buy a large amount and immediately receive 2×.
+* Adding to the balance first settles the entitlement already accrued, then moves the hold start to the balance-weighted average of the old start and now. Incoming coins bring zero hold time: `held_after = ceil(old_balance × held_before / new_balance)`, which is never more than `held_before`. The weight is then taken from `held_after`.
+  * Dust barely moves the clock. A transfer of 1 atom (or 1 wei) to a holder of `B` atoms shortens their hold time by about `held / B`, which rounds to zero for any realistic balance, so third parties cannot grief a long-term holder back to 1×.
+  * Aged dust cannot lift a large buy to 2×. Dust held for 30 days and then topped up 1000× ends up with about 1/1000 of the hold time, close to 1×.
+  * The round-up favors the holder by at most one second per increase. It never exceeds the hold time the old coins already had.
 * Reducing the balance does not reset the clock. The part that was sold is settled at the current checkpoint weight.
-* A token transfer settles the sender's entitlement, then the receiver's clock starts from zero. The hold time does not move with the wallet.
+* A token transfer settles the sender's entitlement. The sender's clock is unchanged. The receiver's clock is averaged as above; the sender's hold time does not move with the coins.
 * A zero balance clears the position.
+
+On Solana, a holder record tracks exactly one token account: the owner's associated Token-2022 account for the coin. Coins in any other token account earn no holder share. A transfer between an owner's associated account and another account of the same owner changes only the associated side. A direct Token-2022 burn does not run the transfer hook, so the record can show more coins than the account holds. Every `swap`, `claim_holder`, and hook transfer first reconciles the record with the account balance, and anyone may call `sync_holder(owner)` to do it at any time. When a record is reconciled downward, the burned coins earn nothing since the last checkpoint (the burn time is unknown); that share is returned to the holder pot as unallocated quote and paid to the remaining holders with the next fee. The EVM coin has no holder-callable burn, so this case does not arise there.
 
 On Solana, this transfer rule is installed through the Token-2022 transfer hook on the coin the program creates. The hook program is this Tamtry program. The hook authority, metadata authority, mint authority, and freeze authority do not exist after `create_coin`. On Robinhood Chain, the same rules are in the coin contract itself. A plain transfer that bypasses these rules must fail.
 
@@ -219,6 +224,7 @@ The program only exposes these instructions.
 | `claim_creator` | that coin's creator | Withdraws the 20% dev share. |
 | `crank_buyback` | anyone | Buys then burns, with no fee. At most 1% of the pair reserve per crank, and one crank per 600 seconds. |
 | `withdraw_protocol` | multisig | Withdraws the 20% launchpad share. |
+| `sync_holder` | anyone | Reconciles one holder record with the owner's associated coin account (a closed account counts as zero). Removes the weight of coins burned outside the hook. |
 
 There is no instruction to withdraw liquidity, mint more, change the creator, change the percentages, or create a coin on another chain.
 
@@ -283,7 +289,8 @@ These tests must pass first, on both chains.
 * Buy and sell take 3% of the pair asset, and 97% follows the pool rule.
 * The four fee shares sum exactly to the fee taken. The rounding remainder is in the buyback share. The launchpad, dev, and holder shares are not above 40% of the fee.
 * A holder claim does not make the pot negative, including at 2× weight.
-* Adding to a balance resets the hold clock. Moving tokens does not move the hold clock.
+* Adding to a balance moves the hold start to the balance-weighted average, so dust barely moves it and aged dust plus a large buy stays near 1×. Moving tokens does not move the sender's hold clock to the receiver.
+* A direct burn is reconciled: the record follows the coin account and the burned coins stop carrying weight.
 * The crank burns coins, reduces the supply, and takes no fee.
 * Withdrawing liquidity and minting more both fail.
 * The mint authority, freeze authority, hook authority, and metadata authority no longer exist after `create_coin`.
