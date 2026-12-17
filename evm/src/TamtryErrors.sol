@@ -37,3 +37,11 @@ error OperatorTimelock();
 error RenounceDisabled();
 error KInvariant();
 error CrankTooSoon();
+/// Launches, buys, and sells are paused.
+error Paused();
+/// `unpause` was called while trading was already open.
+error NotPaused();
+/// `pause` was called while trading was already stopped.
+error AlreadyPaused();
+/// `pause` and `unpause` are permanently disabled.
+error PauseRenounced();

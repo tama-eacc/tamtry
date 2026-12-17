@@ -11,6 +11,12 @@ pub struct Config {
     pub pending_operator: Pubkey,
     /// Unix time from which `apply_operator` may install `pending_operator`.
     pub pending_operator_at: i64,
+    /// Stops `create_coin` and `swap` (buy and sell) on every pool.
+    /// Claims, peer transfers, the buyback crank, and fee withdrawals stay open.
+    pub paused: bool,
+    /// Set by `renounce_pause`. Pause and unpause then fail forever.
+    /// Appended last so the prefix matches older readers of this account.
+    pub pause_renounced: bool,
 }
 
 #[account]
@@ -90,4 +96,20 @@ pub struct Holder {
     /// Settled quote atoms waiting for `claim_holder`.
     pub pending: u64,
     pub bump: u8,
+}
+
+#[cfg(test)]
+mod tests {
+    use anchor_lang::Space;
+
+    use super::Config;
+
+    /// Pause flags sit after the operator fields. A field inserted above them
+    /// moves this offset and breaks every reader of an initialized config.
+    #[test]
+    fn pause_flags_follow_the_operator_fields() {
+        let operator_tail: usize = 32 + 32 + 1 + 32 + 8;
+        assert_eq!(operator_tail, 105);
+        assert_eq!(Config::INIT_SPACE, operator_tail + 1 + 1);
+    }
 }

@@ -73,6 +73,8 @@ pub mod tamtry_solana {
         config.bump = ctx.bumps.config;
         config.pending_operator = Pubkey::default();
         config.pending_operator_at = 0;
+        config.paused = false;
+        config.pause_renounced = false;
         Ok(())
     }
 
@@ -104,6 +106,40 @@ pub mod tamtry_solana {
         config.pending_operator_at = now
             .checked_add(OPERATOR_CHANGE_DELAY_SECS)
             .ok_or(LaunchError::Overflow)?;
+        Ok(())
+    }
+
+    /// Full emergency stop for the beta. Blocks `create_coin` and both sides
+    /// of `swap` on every pool. Claims, Token-2022 peer transfers (the hook),
+    /// the buyback crank, and fee withdrawals stay available: a pause freezes
+    /// trading, it does not freeze the coin or trap accrued fees.
+    /// Only the fee multisig may call this. A second call reverts.
+    pub fn pause(ctx: Context<OperatorAdmin>) -> Result<()> {
+        let config = &mut ctx.accounts.config;
+        require!(!config.pause_renounced, LaunchError::PauseRenounced);
+        require!(!config.paused, LaunchError::AlreadyPaused);
+        config.paused = true;
+        Ok(())
+    }
+
+    /// Restores launches, buys, and sells. Only the fee multisig may call this.
+    pub fn unpause(ctx: Context<OperatorAdmin>) -> Result<()> {
+        let config = &mut ctx.accounts.config;
+        require!(!config.pause_renounced, LaunchError::PauseRenounced);
+        require!(config.paused, LaunchError::NotPaused);
+        config.paused = false;
+        Ok(())
+    }
+
+    /// Permanently disables `pause` and `unpause`. Reverts while the protocol
+    /// is paused, so trading cannot be frozen with nobody left who can resume
+    /// it. Irreversible, including for the multisig. Intended for after an
+    /// audit, when the beta kill-switch should no longer exist.
+    pub fn renounce_pause(ctx: Context<OperatorAdmin>) -> Result<()> {
+        let config = &mut ctx.accounts.config;
+        require!(!config.pause_renounced, LaunchError::PauseRenounced);
+        require!(!config.paused, LaunchError::Paused);
+        config.pause_renounced = true;
         Ok(())
     }
 
@@ -142,6 +178,7 @@ pub mod tamtry_solana {
     }
 
     pub fn create_coin(ctx: Context<CreateCoin>, args: CreateArgs) -> Result<()> {
+        require!(!ctx.accounts.config.paused, LaunchError::Paused);
         let heads = load_heads(&ctx.accounts.instructions.to_account_info())?;
         let discriminator = anchor_discriminator("create_coin");
         let views: Vec<IxHead<'_>> = heads
@@ -327,6 +364,7 @@ pub mod tamtry_solana {
 
     /// `min_out` is the coins the buyer must receive, or the quote the seller must receive after the fee.
     pub fn swap(ctx: Context<Swap>, side: Side, amount_in: u64, min_out: u64) -> Result<()> {
+        require!(!ctx.accounts.config.paused, LaunchError::Paused);
         require!(ctx.accounts.pool.busy == 0, LaunchError::Reentered);
         require!(
             ctx.accounts.mint.decimals == COIN_DECIMALS,
@@ -1190,6 +1228,10 @@ pub struct Swap<'info> {
     pub quote_token_program: Interface<'info, TokenInterface>,
     pub associated_token_program: Program<'info, AssociatedToken>,
     pub system_program: Program<'info, System>,
+    /// Protocol pause flag. Read-only. Boxed so `Swap`'s account list stays
+    /// inside the BPF stack limit. Seeds bind it to this program's config.
+    #[account(seeds = [b"config"], bump = config.bump)]
+    pub config: Box<Account<'info, Config>>,
 }
 
 #[derive(Accounts)]

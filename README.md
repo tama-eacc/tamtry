@@ -31,21 +31,22 @@ Read [SPEC.md](SPEC.md) for the exact rules and [THREAT_MODEL.md](THREAT_MODEL.m
 7. [Run locally](#run-locally)
 8. [Deploy to testnets](#deploy-to-testnets)
 9. [Add quote tokens through the fee multisig](#add-quote-tokens-through-the-fee-multisig)
-10. [Security notes](#security-notes)
-11. [License](#license)
+10. [Emergency pause](#emergency-pause)
+11. [Security notes](#security-notes)
+12. [License](#license)
 
 ## Architecture
 
 | Path | What it is |
 |-|-|
-| `programs/tamtry-solana` | Solana program (Anchor, Token-2022): `create_coin`, `swap`, claims, buyback crank, and the holder books. |
+| `programs/tamtry-solana` | Solana program (Anchor, Token-2022): `create_coin`, `swap`, claims, buyback crank, the holder books, and the emergency pause. |
 | `programs/tamtry-hook` | The coins' Token-2022 transfer-hook program. It holds only each mint's extra-account-metas list and forwards plain transfers to `tamtry-solana::hook_transfer`, signed by its `hook-authority` PDA. |
 | `evm/` | Solidity (Foundry). `TamtryFactory` creates `TamtryCoin` pools with CREATE2. One factory per EVM chain, non-upgradeable. |
 | `crates/tamtry-message` | Canonical launch-authorization encodings shared by the server and the program: SHA-256 plus ed25519 for Solana, EIP-712 plus secp256k1 for EVM. Includes test vectors. |
 | `server/` | Launch authorization server (`tamtry-launch-auth`). It validates a launch request and asks a **remote signer** for the operator signature. It never holds an operator key. |
 | `signer/` | Optional loopback HTTP signer (`tamtry-signer`) for one operator key. The server does not link it. See [signer/README.md](signer/README.md). |
 | `web/` | Next.js static web client (wallet connect, launch form, swap, docs page). |
-| `tests/create-coin` | LiteSVM integration tests on the real Token-2022 program: `create_coin`, buys and sells through the hook, wallet transfers, burns and `sync_holder`, claims, the buyback crank, operator rotation, and refused direct or spoofed hook calls. |
+| `tests/create-coin` | LiteSVM integration tests on the real Token-2022 program: `create_coin`, buys and sells through the hook, wallet transfers, burns and `sync_holder`, claims, the buyback crank, operator rotation, the emergency pause, and refused direct or spoofed hook calls. |
 | `scripts/` | `check-solana-artifact.sh` verifies that a built `.so` contains exactly one cluster id. |
 
 How a launch works:
@@ -408,11 +409,42 @@ After changing the on-chain list, add or remove the same address in:
 
 The off-chain lists only control what the UI and server offer. The contract is the final authority and rejects anything not enabled by the multisig.
 
+## Emergency pause
+
+`revokeOperator` / `revoke_operator` only stops **new launches**. Buys and sells on coins that already exist keep working. During the unaudited beta the protocol also has a full on-chain pause that stops launches, buys, and sells together.
+
+| Chain | Who can call it | Pause | Resume | Give the switch up |
+|-|-|-|-|-|
+| EVM factory | The Ownable owner (starts as the fee multisig; it moves with `transferOwnership` / `acceptOwnership`) | `pause()` | `unpause()` | `renouncePause()` |
+| Solana program | The fee multisig stored in the config account | `pause` | `unpause` | `renounce_pause` |
+
+While paused, `createCoin` / `create_coin` and `swap` (buy and sell) revert with `Paused` ("Launches, buys, and sells are paused" on Solana). A second pause reverts `AlreadyPaused`. Unpausing when trading is already open reverts `NotPaused`. Anyone else reverts: `OwnableUnauthorizedAccount` on EVM, and Anchor's `has_one` multisig check on Solana.
+
+These keep working during a pause, on purpose:
+
+* Peer transfers of the coin. On Solana that path is Token-2022 → `tamtry-hook` → `hook_transfer`. The hook holds no pause flag. Pausing it would freeze the token, which is a different control, and it is not required to stop launches or trades. `swap` is the only buy and sell.
+* Holder and creator claims, `withdrawProtocol` / `withdraw_protocol`, and the buyback crank.
+
+`renouncePause` / `renounce_pause` is irreversible. It succeeds only while the protocol is **not** paused, so a pause cannot be locked in with nobody left who can lift it. After it, `pause` and `unpause` revert `PauseRenounced` forever, including for a later owner. Operator rotation and the quote whitelist are unchanged. `renounceOwnership` on the factory still reverts: the owner must keep the ability to revoke a leaked operator key.
+
+Trust trade-off during beta: the owner (EVM) or the fee multisig (Solana) can freeze trading on every live pool until they unpause. That is a liveness power, not a way to move reserves. There is still no withdraw, rescue, or mint function for the owner. After an audit, call `renouncePause` / `renounce_pause` if that freeze power should no longer exist. Until the Solana programs are frozen, the upgrade authority can still replace the program; pause does not remove that. See [SECURITY.md](SECURITY.md).
+
+EVM, from the owner:
+
+```bash
+cast send <factory> "pause()"
+cast send <factory> "unpause()"
+cast send <factory> "renouncePause()"
+```
+
+Solana: the multisig signs `pause`, `unpause`, or `renounce_pause`. The only account is the config PDA (`seeds = ["config"]`).
+
 ## Security notes
 
 * **Unaudited.** No independent audit has been done. See the warning at the top.
 * Keys never belong in this repository. `.gitignore` blocks common key, seed, and `.env` patterns, but it is not a safety net. Do not commit key material, broadcast logs, or configs that contain real addresses you want to keep private.
 * The operator key must live in a hardware wallet or KMS/HSM behind a signer that re-validates every request. A leaked operator key is rotated with `rotateOperator` (48-hour delay for the replacement) or stopped immediately with `revokeOperator`. On Solana the multisig uses `rotate_operator` or `revoke_operator`, and anyone calls `apply_operator` after the 48 hours. After a rotation, update `operator_pubkey` on the server and `NEXT_PUBLIC_TAMTRY_OPERATOR_PUBKEY` on the web client. Details are in `SPEC.md`.
+* **Full emergency pause (beta).** The owner on EVM, and the fee multisig on Solana, can `pause` launches, buys, and sells, then `unpause` them. `revokeOperator` does not stop trading on live pools. Pausing does not freeze peer transfers, claims, or the buyback crank, and it cannot move reserves. `renouncePause` / `renounce_pause` permanently removes the switch and can be called only while trading is open. See [Emergency pause](#emergency-pause).
 * The fee multisig and the Ownable owner should be Safes with a threshold of at least 2-of-3 and hardware signers.
 * The server must not be reachable from the public internet except through a TLS reverse proxy.
 * Keep the append-only nonce file (`issued_nonce_path`) safe and backed up. The server refuses to start without it.

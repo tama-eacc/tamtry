@@ -27,6 +27,14 @@
 //!   these checks. `hook_transfer` re-checks every account on its side.
 //! * The extra-account-metas list is written once, from `create_coin`, which
 //!   signs with the Tamtry config PDA. Nobody else can create it.
+//!
+//! Pause lives on the main program, not here. `create_coin` and `swap` read
+//! the config `paused` flag and revert while it is set, and those two
+//! instructions are the only launch and trade paths. This program never
+//! moves quote tokens and never changes pool reserves. A wallet transfer
+//! still runs through `Execute` while trading is paused, so holders are not
+//! frozen. Gating that path would be a token freeze, which is a different
+//! control.
 
 use anchor_lang::prelude::*;
 use anchor_lang::solana_program::instruction::{AccountMeta, Instruction};
