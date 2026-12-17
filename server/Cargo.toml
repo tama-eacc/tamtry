@@ -26,9 +26,9 @@ sha3 = "=0.10.9"
 subtle = "=2.6.1"
 # Wipe bearer material on drop. Already in the lockfile via dalek.
 zeroize = "=1.9.1"
-# Recover Robinhood (EIP-4361) creator signatures. No default features, so
-# pkcs8/schnorr stay out. ecdsa includes arithmetic and recoverable sign.
-k256 = { version = "=0.13.4", default-features = false, features = ["ecdsa", "std"] }
+# Recover and sign secp256k1. No default features, so pkcs8/schnorr stay out.
+# 0.14 uses crypto-bigint 0.7 (RUSTSEC-2026-0387 is fixed there). 0.13 used 0.5.
+k256 = { version = "=0.14.0", default-features = false, features = ["ecdsa", "std"] }
 
 [dev-dependencies]
 tamtry-solana = { path = "../programs/tamtry-solana", default-features = false, features = ["no-entrypoint", "solana-localnet"] }

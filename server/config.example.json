@@ -44,6 +44,7 @@
     "body_max_bytes": 8192,
     "challenge_ttl_secs": 300,
     "read_timeout_ms": 5000,
-    "signer_timeout_ms": 5000
+    "signer_timeout_ms": 5000,
+    "max_authorizations": null
   }
 }

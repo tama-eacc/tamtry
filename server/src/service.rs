@@ -289,6 +289,11 @@ impl LaunchService {
     /// Challenge nonces are not recorded here. They are not signed.
     fn remember_issued(&self, nonce: &[u8; 32]) -> Result<(), AuthError> {
         let mut log = self.issued.lock().map_err(|_| AuthError::Store)?;
+        if let Some(cap) = self.cfg.limits.max_authorizations {
+            if log.len() >= cap as usize {
+                return Err(AuthError::Unavailable);
+            }
+        }
         log.remember(nonce)
     }
 
@@ -727,7 +732,11 @@ fn deposit_commitment_bytes(chain: Chain, deposit: &PairDeposit) -> Result<Vec<u
     if chain.is_evm() {
         Ok(deposit.be().to_vec())
     } else {
-        Ok(deposit.as_u64().ok_or(AuthError::BadDeposit)?.to_le_bytes().to_vec())
+        Ok(deposit
+            .as_u64()
+            .ok_or(AuthError::BadDeposit)?
+            .to_le_bytes()
+            .to_vec())
     }
 }
 

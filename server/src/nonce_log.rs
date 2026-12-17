@@ -30,7 +30,8 @@ impl IssuedNonceLog {
             .append(true)
             .open(path)
             .map_err(|_| AuthError::Store)?;
-        file.seek(SeekFrom::Start(0)).map_err(|_| AuthError::Store)?;
+        file.seek(SeekFrom::Start(0))
+            .map_err(|_| AuthError::Store)?;
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes).map_err(|_| AuthError::Store)?;
         let (records, rest) = bytes.as_chunks::<32>();
@@ -44,6 +45,16 @@ impl IssuedNonceLog {
             }
         }
         Ok(Self { file, seen })
+    }
+
+    pub fn len(&self) -> usize {
+        self.seen.len()
+    }
+
+    // Used by tests. Kept next to `len` for clippy::len_without_is_empty.
+    #[allow(dead_code)]
+    pub fn is_empty(&self) -> bool {
+        self.seen.is_empty()
     }
 
     /// Record `nonce` before the signer is asked. A repeat is refused.
@@ -89,6 +100,7 @@ mod tests {
         let path = empty_file("reopen");
         std::fs::write(&path, []).unwrap();
         let mut log = IssuedNonceLog::open(&path).unwrap();
+        assert!(log.is_empty());
         let nonce = [9u8; 32];
         log.remember(&nonce).unwrap();
         drop(log);

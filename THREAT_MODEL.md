@@ -337,6 +337,8 @@ already started.
 
 ## What the remote signer must check
 
+`signer/` is a loopback implementation of the checks in this section, for one chain and one key. The launch server does not link that crate. A hardware wallet or KMS/HSM can replace the process later if it speaks the same HTTP body and still performs these checks. Setup is in `signer/README.md`.
+
 Solana and each EVM chain are separate signers. A Solana key must not sign an
 EVM payload, and an EVM key must not sign a Solana preimage. Two EVM chains
 must not share an operator. One process must not mix mainnet ids (56, 8453,

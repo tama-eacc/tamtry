@@ -22,7 +22,7 @@ export const DOCS: { title: string; lede: string; blocks: DocBlock[] } = {
     },
     {
       heading: "Mainnet",
-      body: "Mainnet is not live. When the program, factory, RPC, and launch server are unset, this site stays in a coming-soon state and will not ask a wallet to sign.",
+      body: "This site is an Experimental / Unaudited Beta. Tamtry has not had an independent security audit. Do not use real funds. Mainnet is not live. When the program, factory, RPC, and launch server are unset, this site stays in a coming-soon state and will not ask a wallet to sign.",
     },
   ],
 };

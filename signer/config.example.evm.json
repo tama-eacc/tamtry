@@ -1,0 +1,10 @@
+{
+  "bind": "127.0.0.1:8788",
+  "chain_id": "97",
+  "program": "REPLACE_WITH_FACTORY_ADDRESS",
+  "quotes": ["0xae13d989dac2f0debff460ac112a837c89baa7cd"],
+  "operator_pubkey": "REPLACE_WITH_OPERATOR_ADDRESS",
+  "nonce_path": "/var/lib/tamtry/bsc-testnet-nonces.bin",
+  "max_signatures": 100,
+  "max_requests_per_minute": 60
+}

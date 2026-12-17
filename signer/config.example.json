@@ -1,0 +1,10 @@
+{
+  "bind": "127.0.0.1:8787",
+  "chain_id": "solana-devnet",
+  "program": "REPLACE_WITH_SOLANA_PROGRAM_ADDRESS",
+  "quotes": ["REPLACE_WITH_QUOTE_MINT"],
+  "operator_pubkey": "REPLACE_WITH_OPERATOR_PUBKEY_HEX",
+  "nonce_path": "/var/lib/tamtry/solana-devnet-nonces.bin",
+  "max_signatures": 100,
+  "max_requests_per_minute": 60
+}

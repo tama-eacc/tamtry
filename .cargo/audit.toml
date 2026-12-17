@@ -1,0 +1,9 @@
+# Advisories that remain after the pre-testnet pass.
+# A new advisory is still a CI failure. Do not add an id here without a note in SECURITY.md.
+
+[advisories]
+ignore = [
+    # curve25519-dalek 4.1.3 AVX-512 backend. Nightly-only on this crate version.
+    # Anchor and the Solana crates pin 4.1.3. CI uses stable Rust 1.100.0.
+    "RUSTSEC-2026-0620",
+]

@@ -66,6 +66,7 @@ id.json
 evm/broadcast/
 evm/cache/
 evm/out/
+evm/slither.json
 broadcast/
 cache/
 .deployments/

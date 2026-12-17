@@ -402,10 +402,7 @@ impl EphemeralEvmSigner {
     }
 
     fn sign_digest(&self, digest: &[u8; 32]) -> Result<[u8; 65], AuthError> {
-        let (sig, recid) = self
-            .key
-            .sign_prehash_recoverable(digest)
-            .map_err(|_| AuthError::SignerUnavailable)?;
+        let (sig, recid) = self.key.sign_prehash_recoverable(digest);
         let mut out = [0u8; 65];
         out[..64].copy_from_slice(&sig.to_bytes());
         out[64] = recid.to_byte() + 27;
@@ -457,7 +454,7 @@ mod tests {
     fn secp256k1_accepts_low_s_and_rejects_high_s_and_bad_v() {
         let key = k256::ecdsa::SigningKey::from_slice(&[0x44; 32]).expect("test key");
         let digest = [0x11u8; 32];
-        let (sig, recid) = key.sign_prehash_recoverable(&digest).expect("sign");
+        let (sig, recid) = key.sign_prehash_recoverable(&digest);
         let mut raw = [0u8; 65];
         raw[..64].copy_from_slice(&sig.to_bytes());
         let v = recid.to_byte() + 27;

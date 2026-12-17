@@ -76,10 +76,30 @@ img { max-width: 100%; }
 .grain { opacity: 0.28; mix-blend-mode: multiply; }
 .paper { opacity: 0.06; mix-blend-mode: multiply; }
 
-.nav {
+.sticky-top {
   position: sticky;
   top: 0;
   z-index: 30;
+}
+.beta-banner {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem 0.75rem;
+  align-items: baseline;
+  margin: 0;
+  padding: 0.55rem 1.1rem;
+  background: #9d1248;
+  color: #fff8f0;
+  font-family: var(--font-mono);
+  font-size: 0.82rem;
+  line-height: 1.35;
+  letter-spacing: 0.01em;
+}
+.beta-banner strong { font-weight: 600; }
+.nav {
+  position: relative;
+  top: auto;
+  z-index: 1;
   display: grid;
   grid-template-columns: auto 1fr auto;
   align-items: center;
