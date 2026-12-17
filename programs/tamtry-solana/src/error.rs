@@ -62,4 +62,12 @@ pub enum LaunchError {
     NoOperatorProposal,
     #[msg("The pending operator is still inside its 48-hour delay")]
     OperatorTimelock,
+    #[msg("Launches, buys, and sells are paused")]
+    Paused,
+    #[msg("The protocol is not paused")]
+    NotPaused,
+    #[msg("The protocol is already paused")]
+    AlreadyPaused,
+    #[msg("Pause authority has been permanently renounced")]
+    PauseRenounced,
 }

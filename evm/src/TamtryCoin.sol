@@ -18,15 +18,23 @@ import {
     NotAHolder,
     NothingOwed,
     Overflow,
+    Paused,
     Slippage,
     Unauthorized,
     ZeroAddress,
     ZeroAmount
 } from "./TamtryErrors.sol";
 
+/// Factory pause flag. Official coins set `factory` to the Tamtry factory.
+interface ITamtryPause {
+    function paused() external view returns (bool);
+}
+
 /// Coin and its constant-product pool. The whole supply is minted once, to
 /// this contract. There is no further mint, no owner, and no liquidity exit.
 /// Holder weight lives in `_update`, matching the Solana transfer hook.
+/// Buys and sells read `paused()` on the immutable factory. This contract
+/// has no pause of its own. Peer transfers are not trades and stay open.
 contract TamtryCoin is ERC20, ReentrancyGuard {
     using SafeERC20 for IERC20;
 
@@ -130,6 +138,7 @@ contract TamtryCoin is ERC20, ReentrancyGuard {
     }
 
     function swap(Side side, uint256 amountIn, uint256 minOut, uint256 deadline) external nonReentrant whenLive {
+        if (ITamtryPause(factory).paused()) revert Paused();
         if (block.timestamp > deadline) revert DeadlineExpired();
         if (side == Side.Buy) {
             _buy(amountIn, minOut);

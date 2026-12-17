@@ -1,6 +1,8 @@
 //! End-to-end `create_coin` against the real ed25519 precompile, Token-2022,
 //! and WSOL, inside LiteSVM. The create transaction is a v0 message whose
-//! static accounts come from an address lookup table.
+//! static accounts come from an address lookup table. The suite also covers
+//! the emergency pause: it blocks launches, buys, and sells, and a peer
+//! transfer through the hook still settles.
 //!
 //! The BPF files are build outputs, not source. From the repo root:
 //!
@@ -1003,6 +1005,7 @@ fn swap_ix(user: &Address, mint: &Address, buy: bool, amount_in: u64, min_out: u
             AccountMeta::new_readonly(token, false),
             AccountMeta::new_readonly(id(ASSOCIATED_TOKEN), false),
             AccountMeta::new_readonly(id(SYSTEM), false),
+            AccountMeta::new_readonly(pda(&tamtry, &[b"config"]), false),
         ],
         data,
     }
@@ -1484,4 +1487,192 @@ fn hook_refuses_direct_and_spoofed_calls() {
     assert_eq!(snapshot(&world, &mint, &owners), before, "a refused call changed the books");
     assert_books_match(&world, &mint, &alice.pubkey());
     assert_books_match(&world, &mint, &mallory.pubkey());
+}
+
+fn config_flags(world: &World) -> (u8, u8) {
+    let data = world
+        .svm
+        .get_account(&pda(&id(TAMTRY), &[b"config"]))
+        .expect("config")
+        .data;
+    // discriminator + multisig + operator + bump + pending operator + effective time
+    let paused_at = 8 + 32 + 32 + 1 + 32 + 8;
+    assert!(data.len() > paused_at + 1, "config len {}", data.len());
+    (data[paused_at], data[paused_at + 1])
+}
+
+/// The fee multisig can stop launches, buys, and sells, then resume them.
+/// A stranger cannot. Renouncing while unpaused removes the switch forever.
+/// A wallet transfer still runs through the hook while trading is paused.
+#[test]
+fn pause_blocks_launch_buy_and_sell_until_unpause_or_renounce() {
+    let mut world = boot();
+    let multisig = world.multisig.insecure_clone();
+    let stranger = Keypair::new();
+    world.svm.airdrop(&stranger.pubkey(), 1_000_000_000).unwrap();
+    assert_eq!(config_flags(&world), (0, 0));
+
+    let mint = launch_ok_coin(&mut world);
+    let alice = wallet_with_wsol(&mut world, 2_000_000);
+    send_ok(
+        &mut world,
+        &[&alice],
+        vec![swap_ix(&alice.pubkey(), &mint, true, 100_000, 1)],
+    );
+    let bought = coin_balance(&world, &alice.pubkey(), &mint);
+    assert!(bought > 1);
+    let quote_after_buy = wsol_balance(&world, &alice.pubkey());
+
+    let denied = try_legacy(
+        &mut world,
+        &[&stranger],
+        operator_instruction("pause", Some(&stranger.pubkey()), None),
+    )
+    .expect_err("only the multisig may pause");
+    assert!(denied.contains("ConstraintHasOne") || denied.contains("2001"), "{denied}");
+    assert_eq!(config_flags(&world), (0, 0));
+
+    try_legacy(
+        &mut world,
+        &[&multisig],
+        operator_instruction("pause", Some(&multisig.pubkey()), None),
+    )
+    .expect("pause");
+    assert_eq!(config_flags(&world), (1, 0));
+    let again = try_legacy(
+        &mut world,
+        &[&multisig],
+        operator_instruction("pause", Some(&multisig.pubkey()), None),
+    )
+    .expect_err("already paused");
+    assert!(again.contains("AlreadyPaused"), "{again}");
+
+    let blocked = launch_for(&world, "cat", "CAT", NOW + 600);
+    let blocked_tx = compile(
+        &world,
+        create_instructions(&world, &blocked, &blocked.signature),
+        &[&world.creator, &blocked.mint],
+    );
+    assert_failure(&mut world, blocked_tx, "Error Code: Paused");
+    assert!(world.svm.get_account(&blocked.mint.pubkey()).is_none());
+
+    let buy_err = try_send(
+        &mut world,
+        &[&alice],
+        vec![swap_ix(&alice.pubkey(), &mint, true, 50_000, 1)],
+    )
+    .expect_err("paused buy");
+    assert!(buy_err.contains("Error Code: Paused"), "{buy_err}");
+    let sell_err = try_send(
+        &mut world,
+        &[&alice],
+        vec![swap_ix(&alice.pubkey(), &mint, false, bought / 2, 1)],
+    )
+    .expect_err("paused sell");
+    assert!(sell_err.contains("Error Code: Paused"), "{sell_err}");
+    assert_eq!(coin_balance(&world, &alice.pubkey(), &mint), bought);
+    assert_eq!(wsol_balance(&world, &alice.pubkey()), quote_after_buy);
+
+    let bob = Keypair::new();
+    world.svm.airdrop(&bob.pubkey(), 1_000_000_000).unwrap();
+    let gift = bought / 4;
+    send_ok(
+        &mut world,
+        &[&alice],
+        vec![
+            create_coin_ata_ix(&alice.pubkey(), &bob.pubkey(), &mint),
+            open_holder_ix(&alice.pubkey(), &mint, &bob.pubkey()),
+            coin_transfer_ix(&alice.pubkey(), &bob.pubkey(), &mint, gift),
+        ],
+    );
+    assert_eq!(coin_balance(&world, &bob.pubkey(), &mint), gift);
+    assert_books_match(&world, &mint, &bob.pubkey());
+
+    let unpause_denied = try_legacy(
+        &mut world,
+        &[&stranger],
+        operator_instruction("unpause", Some(&stranger.pubkey()), None),
+    )
+    .expect_err("only the multisig may unpause");
+    assert!(
+        unpause_denied.contains("ConstraintHasOne") || unpause_denied.contains("2001"),
+        "{unpause_denied}"
+    );
+    let renounce_denied = try_legacy(
+        &mut world,
+        &[&stranger],
+        operator_instruction("renounce_pause", Some(&stranger.pubkey()), None),
+    )
+    .expect_err("only the multisig may renounce");
+    assert!(
+        renounce_denied.contains("ConstraintHasOne") || renounce_denied.contains("2001"),
+        "{renounce_denied}"
+    );
+    let stuck = try_legacy(
+        &mut world,
+        &[&multisig],
+        operator_instruction("renounce_pause", Some(&multisig.pubkey()), None),
+    )
+    .expect_err("cannot renounce while paused");
+    assert!(stuck.contains("Error Code: Paused"), "{stuck}");
+    assert_eq!(config_flags(&world), (1, 0));
+
+    try_legacy(
+        &mut world,
+        &[&multisig],
+        operator_instruction("unpause", Some(&multisig.pubkey()), None),
+    )
+    .expect("unpause");
+    assert_eq!(config_flags(&world), (0, 0));
+    let idle = try_legacy(
+        &mut world,
+        &[&multisig],
+        operator_instruction("unpause", Some(&multisig.pubkey()), None),
+    )
+    .expect_err("not paused");
+    assert!(idle.contains("NotPaused"), "{idle}");
+
+    let resumed = compile(
+        &world,
+        create_instructions(&world, &blocked, &blocked.signature),
+        &[&world.creator, &blocked.mint],
+    );
+    world.svm.send_transaction(resumed).expect("launch after unpause");
+
+    send_ok(
+        &mut world,
+        &[&alice],
+        vec![swap_ix(&alice.pubkey(), &mint, true, 50_000, 1)],
+    );
+    let after_buy = coin_balance(&world, &alice.pubkey(), &mint);
+    assert!(after_buy > bought - gift);
+    let sell_in = after_buy / 5;
+    send_ok(
+        &mut world,
+        &[&alice],
+        vec![swap_ix(&alice.pubkey(), &mint, false, sell_in, 1)],
+    );
+    assert_eq!(coin_balance(&world, &alice.pubkey(), &mint), after_buy - sell_in);
+
+    try_legacy(
+        &mut world,
+        &[&multisig],
+        operator_instruction("renounce_pause", Some(&multisig.pubkey()), None),
+    )
+    .expect("renounce");
+    assert_eq!(config_flags(&world), (0, 1));
+    for name in ["pause", "unpause", "renounce_pause"] {
+        let err = try_legacy(
+            &mut world,
+            &[&multisig],
+            operator_instruction(name, Some(&multisig.pubkey()), None),
+        )
+        .expect_err("renounced");
+        assert!(err.contains("PauseRenounced"), "{name}: {err}");
+    }
+    send_ok(
+        &mut world,
+        &[&alice],
+        vec![swap_ix(&alice.pubkey(), &mint, true, 10_000, 1)],
+    );
 }

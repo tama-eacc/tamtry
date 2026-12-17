@@ -136,9 +136,11 @@ Launches pause until anyone calls `applyOperator`: `createCoin` reverts
 `proposeOperator` does not keep the old key live. It succeeds only when
 `operator` is already `address(0)` and reverts `OperatorStillActive`
 otherwise. After `revokeOperator`, `proposeOperator`, the delay, and
-`applyOperator` still install a replacement. `revokeOperator` remains the
-emergency stop when no replacement is chosen yet. It sets `operator` to
-`address(0)` and cancels any pending proposal. A failed `ecrecover` also
+`applyOperator` still install a replacement. `revokeOperator` stops new
+launches when no replacement is chosen yet. It sets `operator` to
+`address(0)` and cancels any pending proposal. It does not stop buys and
+sells. `pause` and `unpause`, called by the Ownable owner, are the full
+emergency switch for launches and for `swap` on every coin. A failed `ecrecover` also
 returns `address(0)`, so a revoked operator must not be treated as a recovered
 signer. `applyOperator` cannot install `address(0)` or an account that has
 code. After apply, signatures from the old operator revert `BadAuthorization`.
@@ -298,8 +300,11 @@ the operator was still live, sets `operator` to `address(0)`, and `createCoin`
 reverts `NoOperator` before `SignatureChecker`. Re-enabling still takes 48
 hours. After `applyOperator`, old signatures are invalid. A leaked EVM key
 does not require a new factory. `renounceOwnership` always reverts, so the
-owner cannot discard revoke and rotation. This server cannot revoke a
-signature that already left.
+owner cannot discard revoke and rotation. `pause` can still freeze launches,
+buys, and sells until `unpause`. That is a liveness power held by the owner
+on EVM and by the fee multisig on Solana. `renouncePause` /
+`renounce_pause` removes it permanently and reverts while trading is
+paused. This server cannot revoke a signature that already left.
 
 The Ownable owner and the fee `multisig` must each be a Safe, or an
 equivalent multisig, with a threshold of at least 2-of-3 and signers on
@@ -312,6 +317,9 @@ rescue, and no fee claim. `setQuote` checks `msg.sender` against the immutable
 fee `multisig`, not against `owner()`. `TamtryCoin` is not Ownable. Its
 `feeMultisig` is the factory's immutable multisig, and `withdrawProtocol`
 accepts only that address. The owner cannot move coin reserves or quote tokens.
+The owner can pause trading. Watch `TradingPaused`, `TradingUnpaused`, and
+`PauseAuthorityRenounced` the same way as the operator events. A pause does
+not transfer balances.
 
 The watcher token (`TAMTRY_WATCHER_TOKEN`) can confirm only a live
 reservation: the same chain, the same coin, and the same normalized name and

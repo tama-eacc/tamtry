@@ -341,11 +341,15 @@ describe("solana transaction builders", () => {
       holderExists: true,
     };
     const swap = buildSwapTx(swapArgs).transaction.instructions.at(-1)!;
-    expect(swap.keys.length).toBe(18);
+    const config = PublicKey.findProgramAddressSync([Buffer.from("config")], new PublicKey(PROGRAM))[0];
+    expect(swap.keys.length).toBe(19);
     expect(swap.keys[10]?.pubkey.equals(metas)).toBe(true);
     expect(swap.keys[11]?.pubkey.toBase58()).toBe(HOOK);
     expect(swap.keys[12]?.pubkey.equals(signer)).toBe(true);
     expect(swap.keys[13]?.pubkey.toBase58()).toBe(PROGRAM);
+    expect(swap.keys[18]?.pubkey.equals(config)).toBe(true);
+    expect(swap.keys[18]?.isSigner).toBe(false);
+    expect(swap.keys[18]?.isWritable).toBe(false);
     for (const key of swap.keys.slice(10, 14)) {
       expect(key.isSigner).toBe(false);
       expect(key.isWritable).toBe(false);

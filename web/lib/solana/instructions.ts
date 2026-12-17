@@ -336,6 +336,7 @@ export function swapInstruction(args: {
   const vaultHolder = findPda(args.programId, [ascii("holder"), args.mint.toBuffer(), pool.toBuffer()]);
   if (args.hookProgramId.equals(args.programId)) throw new Error("hook program");
   const extra = extraMetasAddress(args.hookProgramId, args.mint);
+  const config = findPda(args.programId, [ascii("config")]);
   const side = args.side === "buy" ? 0 : 1;
   const data = concatBytes([
     anchorDiscriminator("swap"),
@@ -364,6 +365,7 @@ export function swapInstruction(args: {
       { pubkey: args.quoteTokenProgram, isSigner: false, isWritable: false },
       { pubkey: ASSOCIATED_TOKEN, isSigner: false, isWritable: false },
       { pubkey: SystemProgram.programId, isSigner: false, isWritable: false },
+      { pubkey: config, isSigner: false, isWritable: false },
     ],
     data: Buffer.from(data),
   });

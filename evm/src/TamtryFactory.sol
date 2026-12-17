@@ -23,13 +23,17 @@ import {
     EthNotAccepted,
     FeeOnTransfer,
     Insolvent,
+    AlreadyPaused,
     NoOperator,
     NoOperatorProposal,
     NonceUsed,
+    NotPaused,
     OperatorIsMultisig,
     OperatorStillActive,
     OperatorTimelock,
     Overflow,
+    PauseRenounced,
+    Paused,
     QuoteNotAllowed,
     RenounceDisabled,
     TwoCoins,
@@ -51,7 +55,13 @@ import {
 /// `rotateOperator`: it revokes the current operator in the same transaction,
 /// then starts a fresh 48-hour proposal. `proposeOperator` succeeds only
 /// while `operator` is already `address(0)`, so it cannot leave the old key
-/// live. `revokeOperator` is the emergency stop when no replacement is chosen yet.
+/// live. `revokeOperator` stops new launches when no replacement is chosen yet.
+/// It does not stop buys and sells on coins that already exist.
+/// `pause` and `unpause` are the full emergency switch. The Ownable owner
+/// calls them. While `paused` is true, `createCoin` and every coin's `swap`
+/// (buy and sell) revert `Paused`. Claims, peer transfers, the buyback crank,
+/// and fee withdrawals stay available. `renouncePause` permanently removes
+/// the switch and succeeds only while the protocol is not paused.
 /// Authorizations must satisfy `block.timestamp < expiry` and
 /// `expiry <= block.timestamp + MAX_AUTH_TTL` (900 seconds).
 /// The operator is an EOA. Contract code is rejected at install, and
@@ -106,12 +116,19 @@ contract TamtryFactory is EIP712, Ownable2Step, ReentrancyGuard {
     mapping(bytes32 => Stamp) public launches;
     mapping(address => bool) public isCoin;
     uint256 public coinCount;
+    /// True while launches, buys, and sells are stopped.
+    bool public paused;
+    /// True after `renouncePause`. `pause` and `unpause` then revert forever.
+    bool public pauseRenounced;
 
     event QuoteSet(address indexed asset, uint256 minDeposit, bool enabled);
     event OperatorProposed(address indexed currentOperator, address indexed newOperator, uint256 effectiveAt);
     event OperatorProposalCanceled(address indexed pendingOperator);
     event OperatorApplied(address indexed previous, address indexed newOperator);
     event OperatorRevoked(address indexed previousOperator);
+    event TradingPaused(address indexed account);
+    event TradingUnpaused(address indexed account);
+    event PauseAuthorityRenounced(address indexed account);
     event CoinCreated(
         address indexed coin,
         address indexed creator,
@@ -217,6 +234,37 @@ contract TamtryFactory is EIP712, Ownable2Step, ReentrancyGuard {
         _clearOperator();
     }
 
+    /// Stops new launches and buys and sells on every coin from this factory.
+    /// Does not move reserves, freeze transfers, or block claims. A second
+    /// call reverts `AlreadyPaused`. After `renouncePause`, this reverts
+    /// `PauseRenounced`.
+    function pause() external onlyOwner nonReentrant {
+        if (pauseRenounced) revert PauseRenounced();
+        if (paused) revert AlreadyPaused();
+        paused = true;
+        emit TradingPaused(msg.sender);
+    }
+
+    /// Restores launches, buys, and sells. Reverts `NotPaused` when trading
+    /// is already open, and `PauseRenounced` after the switch is given up.
+    function unpause() external onlyOwner nonReentrant {
+        if (pauseRenounced) revert PauseRenounced();
+        if (!paused) revert NotPaused();
+        paused = false;
+        emit TradingUnpaused(msg.sender);
+    }
+
+    /// Irreversible. The owner, including every later owner, loses `pause`
+    /// and `unpause`. Reverts while paused so the protocol cannot be frozen
+    /// with no remaining caller who can resume trading. Operator rotation
+    /// and the fee multisig are unchanged: `renounceOwnership` stays disabled.
+    function renouncePause() external onlyOwner nonReentrant {
+        if (pauseRenounced) revert PauseRenounced();
+        if (paused) revert Paused();
+        pauseRenounced = true;
+        emit PauseAuthorityRenounced(msg.sender);
+    }
+
     function launchedAt(string calldata name, string calldata ticker) external view returns (bool set, uint64 at) {
         Stamp memory stamp = launches[_identity(name, ticker)];
         return (stamp.set, stamp.at);
@@ -267,6 +315,7 @@ contract TamtryFactory is EIP712, Ownable2Step, ReentrancyGuard {
     /// here (WETH or WBNB). Other quotes are pulled from the creator. A salt
     /// whose address does not end in `7a6c` reverts.
     function createCoin(Launch calldata launch, bytes calldata signature) external payable nonReentrant {
+        if (paused) revert Paused();
         if (block.chainid != CHAIN_ID) revert WrongChain();
         _lockOneCoin();
         TamtryMath.requireIdentity(launch.name, launch.ticker);
