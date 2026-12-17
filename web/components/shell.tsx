@@ -29,6 +29,11 @@ export function Shell({ children, coins = [] }: { children: ReactNode; coins?: L
     <>
       <a className="skip" href="#main">Skip to content</a>
       <Grain />
+      <div className="sticky-top">
+      <p className="beta-banner" role="note">
+        <strong>Experimental / Unaudited Beta.</strong>
+        <span>Tamtry has not had an independent security audit. Do not use real funds.</span>
+      </p>
       <header className="nav">
         <Link href="/" className="brand" aria-label="Tamtry home">
           <TMark height={32} />
@@ -44,6 +49,7 @@ export function Shell({ children, coins = [] }: { children: ReactNode; coins?: L
           <ConnectButton />
         </div>
       </header>
+      </div>
       {open ? (
         <div className="mobile-panel">
           {LINKS.map((link) => (

@@ -56,6 +56,33 @@ Work through this list for every deployment. The step-by-step devnet commands ar
 
 - [ ] **Independent professional audit.** This repository's review is internal, not a professional audit. Get an independent audit of `evm/`, `programs/tamtry-solana/` and `programs/tamtry-hook/`, including the transfer-hook boundary, before any mainnet deployment.
 
+## Pre-testnet hardening
+
+These items were checked in the repository. They are not a deployment and they are not an audit.
+
+- [x] **Automated tests.** `forge test` covers the EVM contracts. `cargo test` covers `tamtry-message`, both Solana programs (localnet), `tamtry-launch-auth`, and `tamtry-signer`. The web job lints, typechecks, tests, and builds.
+- [x] **Dependency and static-analysis CI.** `.github/workflows/security.yml` runs `cargo audit`, `npm audit` (high severity fails the job; the known moderate Solana advisories are an allowlist), and Slither. `scripts/check-slither.py` fails on a new high or medium finding in `evm/src`. The six findings it allows are reviewed false positives (WETH deposit, zero-dust equality, a reverting `receive`, and a checked `tryRecoverCalldata`).
+- [x] **Loopback operator signer.** `signer/` implements the HTTP contract in `THREAT_MODEL.md` for one chain and one key. It binds to `127.0.0.1` or `::1` only, requires a bearer, loads the key from a file or the environment, and keeps a separate append-only nonce file. The server binary still holds no operator key.
+- [x] **Web beta notice.** Every page shows "Experimental / Unaudited Beta" and says the code has not had an independent security audit. Do not use real funds.
+- [x] **Emergency controls present in the contracts.** `TamtryFactory.revokeOperator` stops launches immediately. `rotateOperator` stops the current key in the same transaction and starts a 48-hour replacement. `setQuote(asset, minDeposit, false)` removes a quote from new launches and does not touch existing pools. Solana has `revoke_operator` and `rotate_operator`. Calling them on a live deployment is still an operator action and is not done by this repository.
+- [x] **Guarded-beta ceilings.** The server config accepts optional `limits.max_authorizations`. The signer accepts optional `max_signatures`. Per-IP and per-wallet rate limits were already enforced. Leaving the new ceilings unset does not change existing behavior.
+
+### Still required before mainnet
+
+Leave these unticked until a person does them. This pull request does not.
+
+- [ ] **Independent professional audit** of `evm/`, `programs/tamtry-solana/`, and `programs/tamtry-hook/`, including the transfer-hook boundary.
+- [ ] **Hardware wallet or HSM** for each operator key. `signer/` is a software process for a testnet VPS, not a hardware signer.
+- [ ] **Safe (or equivalent) multisig**, at least 2-of-3, with hardware signers, for the factory owner, the fee multisig, and both Solana upgrade authorities.
+- [ ] **Mainnet deploy** of the reviewed bytecode, on one chain, only after the audit and the multisig are in place. This repository does not deploy.
+
+### Dependency notes that are still open
+
+- **`@solana/web3.js` 1.99.0 (npm, moderate).** 1.99.0 is the last 1.x release. `npm audit` reports six moderate advisories (`GHSA-528h-pc64-c93x`, `GHSA-hqr4-qq8f-hg3x`, `GHSA-mjw6-4jj6-33hc` through `jayson` → `stream-json`, and `GHSA-w5hq-g745-h8pq` through `uuid` in `@solflare-wallet/sdk` and `jayson`). The only audit fix is `@solana/web3.js` 3.x, which removes `PublicKey`, `Transaction`, and `VersionedTransaction`. The web client and the Phantom, Solflare, and Backpack adapters are built on that 1.x API, so the upgrade is not a version bump. The `uuid` bug is a missing bounds check when the caller passes a buffer; this app calls `v4()` with no buffer. The `stream-json` bugs are a browser-tab denial of service and a prototype-pollution issue in the Solana JSON-RPC parser, which a malicious RPC can hit. Use a trusted RPC. Do not treat a green `npm audit` as a clean tree until the Solana client is migrated.
+- **`curve25519-dalek` 4.1.3 (RUSTSEC-2026-0620).** The bad backend is AVX-512. On 4.1.3 that backend is compiled only with nightly, and only if the CPU has `avx512ifma` and `avx512vl`. Anchor and the Solana crates pin 4.1.3, so a low-risk bump is not available. CI uses stable Rust 1.100.0. Do not build this repo with nightly or `-C target-cpu=native`.
+- **`crypto-bigint` (RUSTSEC-2026-0387) is fixed in this tree.** `k256` is 0.14.0, which uses `crypto-bigint` 0.7.12. The server and the signer both build against that version. `cargo audit` no longer reports this id.
+- **`bincode` 1.3.3** is unmaintained (RUSTSEC-2025-0141) and is pulled in by the Solana crates. There is no fixed upgrade. It is not the authorization encoding.
+
 ## Never commit secrets
 
 Never put private keys, seed phrases, API keys, or `.env` files in issues, pull requests, or commits. If you find a secret in this repository, report it privately as described above.

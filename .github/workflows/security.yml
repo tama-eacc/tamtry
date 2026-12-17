@@ -1,0 +1,95 @@
+name: security
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  cargo-audit:
+    name: cargo audit
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: 1.100.0
+
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --locked --version 0.23.0
+
+      - name: Audit
+        run: cargo audit
+        # .cargo/audit.toml ignores only RUSTSEC-2026-0620. See SECURITY.md.
+
+  npm-audit:
+    name: npm audit allowlist
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+
+      - name: Setup Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install
+        run: npm ci --ignore-scripts
+
+      - name: Audit
+        run: |
+          set -euo pipefail
+          npm audit --json > "$RUNNER_TEMP/npm-audit.json" || true
+          node scripts/check-audit.mjs "$RUNNER_TEMP/npm-audit.json"
+          npm audit --audit-level=high
+
+  slither:
+    name: slither
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          submodules: true
+          persist-credentials: false
+
+      - name: Install Foundry
+        uses: foundry-rs/foundry-toolchain@dba66c27052e63476d886f22216e119ba7e615bf
+        with:
+          version: v1.9.0
+
+      - name: Install Slither
+        run: python3 -m pip install --user 'slither-analyzer==0.11.6'
+
+      # crytic-compile 0.4 (pulled by Slither 0.11.6) understands Foundry's
+      # via-ir artifacts. --fail-none lets the checker below decide. Test
+      # contracts are ignored there. Production false positives are listed
+      # in scripts/check-slither.py.
+      - name: Slither high and medium in src
+        working-directory: evm
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.local/bin:$PATH"
+          slither . \
+            --foundry-compile-all \
+            --exclude-dependencies \
+            --json slither.json \
+            --fail-none
+          python3 ../scripts/check-slither.py slither.json

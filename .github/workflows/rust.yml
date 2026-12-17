@@ -33,6 +33,7 @@ jobs:
           cargo test --locked -p tamtry-solana --no-default-features --features solana-localnet
           cargo test --locked -p tamtry-hook --no-default-features --features solana-localnet
           cargo test --locked -p tamtry-launch-auth
+          cargo test --locked -p tamtry-signer
 
       - name: Clippy
         run: |
@@ -41,6 +42,7 @@ jobs:
           cargo clippy --locked -p tamtry-solana --no-default-features --features solana-localnet -- -D warnings
           cargo clippy --locked -p tamtry-hook --no-default-features --features solana-localnet -- -D warnings
           cargo clippy --locked -p tamtry-launch-auth -- -D warnings
+          cargo clippy --locked -p tamtry-signer --all-targets -- -D warnings
 
   cluster:
     name: exactly one cluster feature

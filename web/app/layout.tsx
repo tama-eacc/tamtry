@@ -7,7 +7,7 @@ import "./globals.css";
 
 export const metadata: Metadata = {
   title: "Tamtry",
-  description: "Launch one coin on one chain. The fee is locked. Liquidity stays in the pool.",
+  description: "Experimental, unaudited beta. Do not use real funds. Launch one coin on one chain. The fee is locked. Liquidity stays in the pool.",
   icons: {
     icon: [
       { url: "/icon.svg", type: "image/svg+xml" },

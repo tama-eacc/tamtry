@@ -10,6 +10,19 @@ import { coinFromPath, coinRoute, parseIndexerPayload } from "@/lib/indexer";
 import { displayText, imageOk } from "@/lib/media";
 import { connectSrc, contentSecurityPolicy, headersFile, injectHashes } from "../security/policy.mjs";
 
+describe("unaudited beta notice", () => {
+  it("stays on every page and does not claim an audit", () => {
+    const shell = readFileSync(new URL("../components/shell.tsx", import.meta.url), "utf8");
+    const docs = readFileSync(new URL("../lib/docs.ts", import.meta.url), "utf8");
+    expect(shell).toContain("Experimental / Unaudited Beta.");
+    expect(shell).toContain("has not had an independent security audit");
+    expect(shell).toContain("Do not use real funds.");
+    expect(shell).toContain('role="note"');
+    expect(docs).toContain("Experimental / Unaudited Beta");
+    expect(docs).toContain("Do not use real funds.");
+  });
+});
+
 describe("security headers", () => {
   it("denies frames, skips unsafe script sources, and matches the snapshot", () => {
     const policy = contentSecurityPolicy({});

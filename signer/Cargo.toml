@@ -1,0 +1,26 @@
+[package]
+name = "tamtry-signer"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+description = "Loopback HTTP signer for one Tamtry operator key. The launch server never links this crate."
+
+[[bin]]
+name = "tamtry-signer"
+path = "src/main.rs"
+
+[dependencies]
+# Same canonical bytes the server and the chain use.
+tamtry-message = { path = "../crates/tamtry-message", features = ["eip712"] }
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = "=1.0.157"
+bs58 = "=0.5.1"
+# Default features include zeroize, so the ed25519 key is wiped on drop.
+ed25519-dalek = "=2.2.0"
+# Public recovery and signing. No pkcs8 or schnorr.
+# 0.14 uses crypto-bigint 0.7, which fixes RUSTSEC-2026-0387. 0.13 used 0.5.
+k256 = { version = "=0.14.0", default-features = false, features = ["ecdsa", "std"] }
+sha3 = "=0.10.9"
+subtle = "=2.6.1"
+zeroize = "=1.9.1"

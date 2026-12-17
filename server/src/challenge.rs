@@ -142,7 +142,7 @@ fn verify_ethereum(
     let sig = k256::ecdsa::Signature::from_slice(&signature[..64])
         .map_err(|_| AuthError::BadSignature)?;
     let recovered =
-        k256::ecdsa::VerifyingKey::recover_from_digest(personal_digest(message), &sig, recid)
+        k256::ecdsa::VerifyingKey::recover_from_prehash(&personal_hash(message), &sig, recid)
             .map_err(|_| AuthError::BadSignature)?;
     let address = eth_address(&recovered).ok_or(AuthError::BadSignature)?;
     if address.as_slice() != expected {
@@ -159,6 +159,14 @@ fn recovery_id(v: u8) -> Result<k256::ecdsa::RecoveryId, AuthError> {
     k256::ecdsa::RecoveryId::try_from(id).map_err(|_| AuthError::BadSignature)
 }
 
+fn personal_hash(message: &[u8]) -> [u8; 32] {
+    use sha3::Digest;
+    let digest = personal_digest(message).finalize();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    out
+}
+
 fn personal_digest(message: &[u8]) -> Keccak256 {
     let mut prefixed = Vec::with_capacity(message.len() + 64);
     prefixed.extend_from_slice(b"\x19Ethereum Signed Message:\n");
@@ -168,7 +176,7 @@ fn personal_digest(message: &[u8]) -> Keccak256 {
 }
 
 pub(crate) fn eth_address(key: &k256::ecdsa::VerifyingKey) -> Option<[u8; 20]> {
-    let point = key.to_encoded_point(false);
+    let point = key.to_sec1_point(false);
     let bytes = point.as_bytes();
     if bytes.len() != 65 || bytes[0] != 0x04 {
         return None;
@@ -216,8 +224,7 @@ impl TestEth {
     pub fn sign_login(&self, message: &str) -> Vec<u8> {
         let (sig, recid) = self
             .signing
-            .sign_digest_recoverable(personal_digest(message.as_bytes()))
-            .expect("sign");
+            .sign_prehash_recoverable(&personal_hash(message.as_bytes()));
         let mut out = Vec::with_capacity(65);
         out.extend_from_slice(&sig.to_bytes());
         out.push(recid.to_byte() + 27);

@@ -43,6 +43,7 @@ Read [SPEC.md](SPEC.md) for the exact rules and [THREAT_MODEL.md](THREAT_MODEL.m
 | `evm/` | Solidity (Foundry). `TamtryFactory` creates `TamtryCoin` pools with CREATE2. One factory per EVM chain, non-upgradeable. |
 | `crates/tamtry-message` | Canonical launch-authorization encodings shared by the server and the program: SHA-256 plus ed25519 for Solana, EIP-712 plus secp256k1 for EVM. Includes test vectors. |
 | `server/` | Launch authorization server (`tamtry-launch-auth`). It validates a launch request and asks a **remote signer** for the operator signature. It never holds an operator key. |
+| `signer/` | Optional loopback HTTP signer (`tamtry-signer`) for one operator key. The server does not link it. See [signer/README.md](signer/README.md). |
 | `web/` | Next.js static web client (wallet connect, launch form, swap, docs page). |
 | `tests/create-coin` | LiteSVM integration tests on the real Token-2022 program: `create_coin`, buys and sells through the hook, wallet transfers, burns and `sync_holder`, claims, the buyback crank, operator rotation, and refused direct or spoofed hook calls. |
 | `scripts/` | `check-solana-artifact.sh` verifies that a built `.so` contains exactly one cluster id. |
@@ -163,7 +164,7 @@ Copy `server/config.example.json` to a file **outside the repository** (for exam
 | `trusted_proxy` | One reverse-proxy IP whose forwarded client address is trusted, or `null`. |
 | `solana` | `{ "cluster", "program", "quotes" }` for the Solana program. |
 | `evm` | Object keyed by decimal chain id (`4663`, `56`, `97`, `8453`, `84532`). Each entry: `name`, `program` (factory address), `quotes` (addresses, or `{address,decimals,symbol}` objects), `operator`, optional `signer_url` (same loopback-only rule as the Solana `signer_url`). |
-| `limits` | Rate limits, body size, and timeouts. |
+| `limits` | Rate limits, body size, and timeouts. Optional `max_authorizations` (positive integer or `null`) caps how many authorization nonces this process will issue. |
 
 One process must not mix mainnet ids (`56`, `8453`, `4663`) with testnet ids (`97`, `84532`), and two chains must not share an operator. Use **a separate config file for testnets**. The server refuses to start on a partial or inconsistent configuration.
 
@@ -180,7 +181,9 @@ Secrets and overrides come from the environment only:
 | `TAMTRY_BSC_*`, `TAMTRY_BASE_*`, `TAMTRY_ROBINHOOD_*` | The same three for BSC (56), Base (8453), and Robinhood (4663). |
 | `TAMTRY_EVM_OPERATOR_<id>`, `TAMTRY_EVM_SIGNER_URL_<id>`, `TAMTRY_EVM_SIGNER_BEARER_<id>` | Generic per-chain-id form, for example `_97`. |
 
-The server asks the signer over HTTP and **does not ship a signer**. You must provide an external HTTP signer for each key that fronts a hardware wallet or a KMS/HSM. The signer must re-validate every field before it signs. The request fields are described in `server/src/signer.rs` (ed25519) and `server/src/evm_signer.rs` (EIP-712), and the checklist is in `THREAT_MODEL.md`. Tests use an in-memory key that is compiled only for `cargo test`.
+The server asks the signer over HTTP and **does not link a signer into its binary**. `signer/` is a separate process you can run on the same VPS for a guarded testnet: it binds to loopback, checks the bearer, and re-validates every field before it signs. A mainnet key should still live in a hardware wallet or KMS/HSM behind the same HTTP contract. The request fields are described in `server/src/signer.rs` (ed25519) and `server/src/evm_signer.rs` (EIP-712), the checklist is in `THREAT_MODEL.md`, and the setup steps are in [signer/README.md](signer/README.md). Server tests use an in-memory key that is compiled only for `cargo test`.
+
+`limits.max_authorizations` in the server config is optional. `null` or omitting it leaves the previous behavior. A positive integer is a hard ceiling on authorization nonces this process will issue. `0` is rejected. Set a small number for a guarded beta. The signer has its own `max_signatures` ceiling, which still applies if the server cap is unset. Per-wallet and per-IP rate limits are unchanged.
 
 ## Build and test each component
 
@@ -222,6 +225,17 @@ cargo test --locked -p tamtry-launch-auth
 cargo clippy --locked -p tamtry-launch-auth -- -D warnings
 cargo build --locked --release -p tamtry-launch-auth
 ```
+
+### Operator signer
+
+```bash
+cargo test --locked -p tamtry-signer
+cargo clippy --locked -p tamtry-signer --all-targets -- -D warnings
+cargo build --locked --release -p tamtry-signer
+```
+
+Setup for a single VPS is in [signer/README.md](signer/README.md). The binary listens on loopback only.
+
 
 ### EVM contracts
 

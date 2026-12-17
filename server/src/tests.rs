@@ -49,6 +49,7 @@ fn limits() -> Limits {
         challenge_ttl_secs: 300,
         read_timeout: Duration::from_secs(2),
         signer_timeout: Duration::from_secs(2),
+        max_authorizations: None,
     }
 }
 
@@ -942,6 +943,57 @@ fn reservation_cap_and_rate_limits() {
     // Each launch is one challenge hit plus one authorize hit.
     let err = sol_launch(&svc, &wallet, COIN_A, "Ip", "IP1", ip(16)).unwrap_err();
     assert_eq!(err, AuthError::RateLimited);
+}
+
+#[test]
+fn authorization_cap_stops_before_another_signature() {
+    let mut capped = limits();
+    capped.max_authorizations = Some(1);
+    let clock = ManualClock::new(START);
+    let svc = open_service(
+        capped,
+        clock,
+        Box::new(SeqNonce(AtomicU64::new(1))),
+        Box::new(EphemeralSigner::generate().unwrap()),
+        None,
+    );
+    let wallet = SolWallet::generate();
+    sol_launch(&svc, &wallet, COIN_A, "Cap Auth", "CAPA", ip(18)).unwrap();
+    assert_eq!(
+        sol_launch(&svc, &wallet, COIN_B, "Cap Auth Two", "CAPB", ip(18)).unwrap_err(),
+        AuthError::Unavailable
+    );
+}
+
+#[test]
+fn authorization_cap_config_is_optional_and_rejects_zero() {
+    let dir = std::env::temp_dir().join(format!(
+        "tamtry-auth-cap-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let env = blank_env();
+    let path = write_cfg(&dir, "{}");
+    let loaded = load_settings(&path, &env).unwrap();
+    assert_eq!(loaded.service.limits.max_authorizations, None);
+
+    let text = std::fs::read_to_string(&path).unwrap().replace(
+        "\"signer_timeout_ms\": 5000",
+        "\"signer_timeout_ms\": 5000, \"max_authorizations\": 25",
+    );
+    std::fs::write(&path, &text).unwrap();
+    let loaded = load_settings(&path, &env).unwrap();
+    assert_eq!(loaded.service.limits.max_authorizations, Some(25));
+
+    let text = text.replace("\"max_authorizations\": 25", "\"max_authorizations\": 0");
+    std::fs::write(&path, text).unwrap();
+    assert_eq!(config_err(load_settings(&path, &env)), AuthError::BadRequest);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -2303,7 +2355,7 @@ fn fixture_operator_signs_the_shared_digest() {
     let digest = hex_decode("24efab9877ff5da38b6c35863b7501b87c321b1aa1360449b2568b4ae10bfae6").unwrap();
     let mut digest_bytes = [0u8; 32];
     digest_bytes.copy_from_slice(&digest);
-    let (sig, recid) = key.sign_prehash_recoverable(&digest_bytes).unwrap();
+    let (sig, recid) = key.sign_prehash_recoverable(&digest_bytes);
     let mut out = [0u8; 65];
     out[..64].copy_from_slice(&sig.to_bytes());
     out[64] = recid.to_byte() + 27;

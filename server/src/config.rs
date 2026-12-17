@@ -31,6 +31,10 @@ pub struct Limits {
     pub challenge_ttl_secs: i64,
     pub read_timeout: Duration,
     pub signer_timeout: Duration,
+    /// Hard ceiling on authorization nonces this process may issue.
+    /// `None` means the issued-nonce file's own record cap is the only limit.
+    /// A guarded beta sets a small number so a bug cannot ask the signer forever.
+    pub max_authorizations: Option<u32>,
 }
 
 /// One configured quote. `decimals` is metadata for operators and the web
@@ -179,7 +183,12 @@ impl EnvOverlay {
             ),
         ];
         for (id, operator, url, bearer) in vars {
-            push_env(&mut evm, *id, std::env::var(operator).ok(), EnvSlot::Operator);
+            push_env(
+                &mut evm,
+                *id,
+                std::env::var(operator).ok(),
+                EnvSlot::Operator,
+            );
             if !url.is_empty() {
                 push_env(&mut evm, *id, std::env::var(url).ok(), EnvSlot::Url);
             }
@@ -295,6 +304,11 @@ struct LimitsFile {
     challenge_ttl_secs: u64,
     read_timeout_ms: u64,
     signer_timeout_ms: u64,
+    /// Optional ceiling on signatures this process will ask for.
+    /// Absent or null keeps the previous unlimited behavior (still bounded by
+    /// the issued-nonce file cap). `0` is rejected.
+    #[serde(default)]
+    max_authorizations: Option<u32>,
 }
 
 const MAINNET_IDS: [u64; 3] = [56, 8453, 4663];
@@ -495,10 +509,7 @@ fn load_evm(
             },
         );
     }
-    Ok(LoadedEvm {
-        configs,
-        signers,
-    })
+    Ok(LoadedEvm { configs, signers })
 }
 
 fn env_sources(env: &EnvOverlay, chain_id: u64) -> (Vec<String>, Vec<String>, Vec<String>) {
@@ -637,7 +648,10 @@ fn parse_evm_chain(chain: Chain, file: &EvmFile) -> Result<([u8; 32], Vec<EvmQuo
             }
         };
         let parsed = parse_address(chain, address)?;
-        if quotes.iter().any(|existing: &EvmQuote| existing.wire == parsed.wire) {
+        if quotes
+            .iter()
+            .any(|existing: &EvmQuote| existing.wire == parsed.wire)
+        {
             return Err(AuthError::BadRequest);
         }
         quotes.push(EvmQuote {
@@ -702,7 +716,17 @@ fn check_limits(file: &LimitsFile) -> Result<Limits, AuthError> {
             .map_err(|_| AuthError::BadRequest)?,
         read_timeout: Duration::from_millis(file.read_timeout_ms),
         signer_timeout: Duration::from_millis(file.signer_timeout_ms),
+        max_authorizations: check_authorization_cap(file.max_authorizations)?,
     })
+}
+
+fn check_authorization_cap(cap: Option<u32>) -> Result<Option<u32>, AuthError> {
+    match cap {
+        None => Ok(None),
+        Some(0) => Err(AuthError::BadRequest),
+        Some(value) if value as usize > crate::store::MAX_NONCES => Err(AuthError::BadRequest),
+        Some(value) => Ok(Some(value)),
+    }
 }
 
 fn check_domain(domain: &str) -> Result<String, AuthError> {
