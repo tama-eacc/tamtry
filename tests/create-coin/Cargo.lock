@@ -3985,6 +3985,7 @@ dependencies = [
  "solana-system-interface",
  "solana-transaction",
  "tamtry-message",
+ "tamtry-solana-admin",
 ]
 
 [[package]]
@@ -3992,6 +3993,15 @@ name = "tamtry-message"
 version = "0.1.0"
 dependencies = [
  "sha2 0.10.9",
+]
+
+[[package]]
+name = "tamtry-solana-admin"
+version = "0.1.0"
+dependencies = [
+ "sha2 0.10.9",
+ "solana-address 2.7.0",
+ "solana-instruction 3.5.1",
 ]
 
 [[package]]

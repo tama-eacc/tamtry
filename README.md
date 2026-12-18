@@ -30,10 +30,11 @@ Read [SPEC.md](SPEC.md) for the exact rules and [THREAT_MODEL.md](THREAT_MODEL.m
 6. [Build and test each component](#build-and-test-each-component)
 7. [Run locally](#run-locally)
 8. [Deploy to testnets](#deploy-to-testnets)
-9. [Add quote tokens through the fee multisig](#add-quote-tokens-through-the-fee-multisig)
-10. [Emergency pause](#emergency-pause)
-11. [Security notes](#security-notes)
-12. [License](#license)
+9. [Solana admin CLI](#solana-admin-cli)
+10. [Add quote tokens through the fee multisig](#add-quote-tokens-through-the-fee-multisig)
+11. [Emergency pause](#emergency-pause)
+12. [Security notes](#security-notes)
+13. [License](#license)
 
 ## Architecture
 
@@ -46,7 +47,8 @@ Read [SPEC.md](SPEC.md) for the exact rules and [THREAT_MODEL.md](THREAT_MODEL.m
 | `server/` | Launch authorization server (`tamtry-launch-auth`). It validates a launch request and asks a **remote signer** for the operator signature. It never holds an operator key. |
 | `signer/` | Optional loopback HTTP signer (`tamtry-signer`) for one operator key. The server does not link it. See [signer/README.md](signer/README.md). |
 | `web/` | Next.js static web client (wallet connect, launch form, swap, docs page). |
-| `tests/create-coin` | LiteSVM integration tests on the real Token-2022 program: `create_coin`, buys and sells through the hook, wallet transfers, burns and `sync_holder`, claims, the buyback crank, operator rotation, the emergency pause, and refused direct or spoofed hook calls. |
+| `tests/create-coin` | LiteSVM integration tests on the real Token-2022 program: `create_coin`, buys and sells through the hook, wallet transfers, burns and `sync_holder`, claims, the buyback crank, operator rotation, the emergency pause, the admin CLI instructions, and refused direct or spoofed hook calls. |
+| `solana-admin/` | `tamtry-solana-admin`, the Solana admin CLI: `init`, `set-quote`, pause controls, and operator rotation. It does not deploy the program. |
 | `scripts/` | `check-solana-artifact.sh` verifies that a built `.so` contains exactly one cluster id. |
 
 How a launch works:
@@ -235,6 +237,16 @@ cargo clippy --locked -p tamtry-signer --all-targets -- -D warnings
 cargo build --locked --release -p tamtry-signer
 ```
 
+### Solana admin CLI
+
+```bash
+cargo test --locked -p tamtry-solana-admin --all-targets
+cargo clippy --locked -p tamtry-solana-admin --all-targets -- -D warnings
+cargo build --locked --release -p tamtry-solana-admin
+```
+
+The binary is `target/release/tamtry-solana-admin`. Usage is in [Solana admin CLI](#solana-admin-cli).
+
 Setup for a single VPS is in [signer/README.md](signer/README.md). The binary listens on loopback only.
 
 
@@ -366,12 +378,74 @@ You need for each EVM testnet:
    ```
 
    The hook program has no `init` and no global config. There is nothing to configure on it after deploy.
-4. Call `init(operator)` once with the **multisig** account as signer, co-signed by the program's **upgrade authority** (the same key may fill both roles). The accounts are `multisig`, `config`, `system_program`, the program id, its ProgramData account, and `upgrade_authority`. The program rejects `init` from anyone else, so nobody can claim the config between your deploy and your `init`. Do this before you make the program immutable: a program with no upgrade authority can no longer be initialized. `operator` must be your Solana operator public key and must differ from the multisig. The repository has no `init` command-line client. Use an Anchor client or script of your own (the instruction layout is in `programs/tamtry-solana/src/lib.rs`). Then call `set_quote(min_deposit, enabled)` for each quote mint (for example WSOL).
+4. Call `init(operator)` once, before you make the program immutable. A program with no upgrade authority can no longer be initialized. The multisig is the `--keypair` signer and pays for the config account. The program's upgrade authority co-signs with `--upgrade-authority` (pass the same file twice when one key fills both roles). `operator` must differ from the multisig. The program rejects `init` from anyone else, so nobody can claim the config between your deploy and your `init`. Then call `set-quote` for each quote mint (for example WSOL). Build the CLI with `cargo build --locked --release -p tamtry-solana-admin` and run the [Solana admin CLI](#solana-admin-cli). Print the transaction with `--dry-run` before you pass `--send`.
 5. Create the address lookup table described in `web/scripts/address-lookup-table.md`. Run `node web/scripts/print-address-lookup-table.mjs <PROGRAM_ID>` to print the addresses and the `solana address-lookup-table` commands. Freeze the table once it is complete.
 6. Configure the server: `solana.cluster = "devnet"`, `solana.program`, `solana.quotes`, `operator_pubkey`, and `signer_url`. The server only signs launch authorizations and does not need the hook id. Configure the web client: `NEXT_PUBLIC_SOLANA_CLUSTER=devnet`, `NEXT_PUBLIC_TAMTRY_SOLANA_RPC_URL`, `NEXT_PUBLIC_TAMTRY_SOLANA_PROGRAM_ID`, `NEXT_PUBLIC_TAMTRY_SOLANA_HOOK_PROGRAM_ID`, `NEXT_PUBLIC_TAMTRY_OPERATOR_PUBKEY`, `NEXT_PUBLIC_TAMTRY_SOLANA_QUOTES`, and `NEXT_PUBLIC_SOLANA_ADDRESS_LOOKUP_TABLE`.
 7. Launch a test coin from the web client with a devnet wallet. The mint keypair must have an address ending in `tagc`; the web client grinds it in a same-origin browser worker (`web/workers/tagc.worker.ts`), so a launch can take a while on a slow device.
 
-Mainnet deployment is out of scope for this guide. It additionally needs hardware-backed multisigs for the owner and fee roles, a KMS/HSM operator signer, monitoring of the operator events, and an independent security audit. See `SPEC.md` ("Before mainnet").
+Mainnet deployment is out of scope for this guide. It additionally needs hardware-backed multisigs for the owner and fee roles, a KMS/HSM operator signer, monitoring of the operator events, and an independent security audit. See `SPEC.md` ("Before mainnet"). The admin CLI refuses a mainnet RPC unless you pass `--allow-mainnet`.
+
+## Solana admin CLI
+
+`tamtry-solana-admin` (`solana-admin/`) sends the admin instructions on a program that is already deployed. It does not deploy or upgrade the program. There is no default RPC and no default program id. Every write requires `--keypair`, and exactly one of `--dry-run` or `--send`. `--dry-run` signs the transaction locally, simulates it, prints it, and does not submit it. A signed dry-run transaction can still be submitted by anyone who copies the output, until the blockhash expires.
+
+The key file is the JSON array written by `solana-keygen` (64 bytes). It must be mode `0600` or `0400`, and it must live outside this repository. The CLI never prints the secret bytes.
+
+```bash
+cargo build --locked --release -p tamtry-solana-admin
+admin=target/release/tamtry-solana-admin
+rpc=https://api.devnet.solana.com
+program=<DEPLOYED_PROGRAM_ID>
+multisig=<path outside the repo>/devnet-multisig.json
+upgrade=<path outside the repo>/devnet-upgrade-authority.json
+```
+
+Read the config account. This does not take a keypair. `--mint` also prints that quote entry.
+
+```bash
+"$admin" --rpc-url "$rpc" --program-id "$program" status
+"$admin" --rpc-url "$rpc" --program-id "$program" --mint <QUOTE_MINT> status
+```
+
+`status` prints `authority` (the fee multisig), `operator`, `pending_operator`, `pending_operator_at`, `paused`, `pause_renounced`, and the quote entry when you pass `--mint`. An operator of all zeros means launches are revoked.
+
+Initialize once. The upgrade authority has to co-sign. Use the same path for both flags when one key is both the multisig and the upgrade authority.
+
+```bash
+"$admin" --rpc-url "$rpc" --program-id "$program" \
+  --keypair "$multisig" --upgrade-authority "$upgrade" \
+  --operator <OPERATOR_PUBKEY> --dry-run init
+"$admin" --rpc-url "$rpc" --program-id "$program" \
+  --keypair "$multisig" --upgrade-authority "$upgrade" \
+  --operator <OPERATOR_PUBKEY> --send init
+```
+
+Whitelist a quote mint. `min-deposit` is in the mint's base units. `--enabled false` stops new launches against that mint and does not touch existing pools.
+
+```bash
+"$admin" --rpc-url "$rpc" --program-id "$program" \
+  --keypair "$multisig" --mint <QUOTE_MINT> \
+  --min-deposit 1000000 --enabled true --dry-run set-quote
+```
+
+Pause, resume, or permanently give up the pause switch. Only the fee multisig in the config account can call these. `renounce-pause` reverts while the protocol is paused, and it cannot be undone.
+
+```bash
+"$admin" --rpc-url "$rpc" --program-id "$program" --keypair "$multisig" --dry-run pause
+"$admin" --rpc-url "$rpc" --program-id "$program" --keypair "$multisig" --dry-run unpause
+"$admin" --rpc-url "$rpc" --program-id "$program" --keypair "$multisig" --dry-run renounce-pause
+```
+
+Operator rotation. `revoke-operator` clears the operator immediately. `rotate-operator` clears it and proposes a replacement that waits 48 hours. Anyone can then send `apply-operator`; the `--keypair` on that command is only the fee payer.
+
+```bash
+"$admin" --rpc-url "$rpc" --program-id "$program" --keypair "$multisig" --dry-run revoke-operator
+"$admin" --rpc-url "$rpc" --program-id "$program" \
+  --keypair "$multisig" --new-operator <NEW_OPERATOR_PUBKEY> --dry-run rotate-operator
+"$admin" --rpc-url "$rpc" --program-id "$program" --keypair "$multisig" --dry-run apply-operator
+```
+
+A URL that contains `mainnet`, or a cluster whose genesis hash is mainnet-beta, is refused unless you also pass `--allow-mainnet`. Cleartext `http://` is accepted only for `127.0.0.1`, `localhost`, and `[::1]`. `withdraw_protocol` moves a pool's protocol fees and is not one of these config commands.
 
 ## Add quote tokens through the fee multisig
 
@@ -398,7 +472,7 @@ Rules enforced on-chain: only the immutable fee multisig may call it; the asset 
 
 ### Solana
 
-Call `set_quote(min_deposit, enabled)` with the multisig as signer and the quote mint as the account. Amounts are in the mint's base units. Match by mint address, never by symbol.
+Call `set_quote(min_deposit, enabled)` with the multisig as signer and the quote mint as the account. Amounts are in the mint's base units. Match by mint address, never by symbol. The admin CLI command is `set-quote`; the flags are in [Solana admin CLI](#solana-admin-cli).
 
 ### Keep the off-chain lists in sync
 
@@ -437,7 +511,7 @@ cast send <factory> "unpause()"
 cast send <factory> "renouncePause()"
 ```
 
-Solana: the multisig signs `pause`, `unpause`, or `renounce_pause`. The only account is the config PDA (`seeds = ["config"]`).
+Solana: the fee multisig signs `pause`, `unpause`, or `renounce_pause`. The accounts are the multisig and the config PDA (`seeds = ["config"]`). Use `tamtry-solana-admin` with `--dry-run` before `--send`. The commands are in [Solana admin CLI](#solana-admin-cli).
 
 ## Security notes
 
