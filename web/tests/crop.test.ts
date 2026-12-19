@@ -54,5 +54,15 @@ describe("square image crop", () => {
     expect(crop).toContain("Cancel");
     expect(crop).toContain("Reset");
     expect(crop).toContain("canvas");
+    expect(crop).toContain('role="dialog"');
+    expect(crop).toContain("Escape");
+    expect(crop).toContain("Zoom in");
+    expect(crop).toContain("Zoom out");
+    expect(crop).not.toContain("crop-preview");
+    const css = readFileSync(new URL("../app/globals.css", import.meta.url), "utf8");
+    expect(css).toContain(".crop-stage");
+    expect(css).toContain("cursor: grab");
+    expect(css).toContain("cursor: grabbing");
+    expect(css).not.toContain(".crop-preview");
   });
 });
