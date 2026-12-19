@@ -56,6 +56,7 @@ describe("square image crop", () => {
     expect(crop).toContain("canvas");
     expect(crop).toContain('role="dialog"');
     expect(crop).toContain("Escape");
+    expect(crop).toContain('document.body.style.overflow = "hidden"');
     expect(crop).toContain("Zoom in");
     expect(crop).toContain("Zoom out");
     expect(crop).not.toContain("crop-preview");

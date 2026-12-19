@@ -156,9 +156,14 @@ export function ImageCropDialog({ src, onApply, onCancel }: CropDialogProps) {
         onCancel();
       }
     }
+    const previousOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
     window.addEventListener("keydown", onKey);
     stageRef.current?.focus();
-    return () => window.removeEventListener("keydown", onKey);
+    return () => {
+      document.body.style.overflow = previousOverflow;
+      window.removeEventListener("keydown", onKey);
+    };
   }, [onCancel]);
 
   const zoomLabel = `${Math.round(zoom * 100)}%`;
@@ -167,7 +172,7 @@ export function ImageCropDialog({ src, onApply, onCancel }: CropDialogProps) {
     <div className="page veil crop-veil" role="dialog" aria-modal="true" aria-labelledby="crop-title" aria-describedby="crop-help" style={{ position: "fixed", inset: 0, zIndex: 60, overflow: "auto" }}>
       <div className="glass crop-card">
         <h2 id="crop-title" className="serif-line">Adjust image</h2>
-        <p id="crop-help" className="fine">Drag the square to frame the coin. The square is the crop.</p>
+        <p id="crop-help" className="fine">Drag to frame a square crop. Zoom if you need a tighter crop.</p>
         <div
           ref={stageRef}
           className={`crop-stage${dragging ? " is-dragging" : ""}`}
