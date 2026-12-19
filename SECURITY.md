@@ -38,7 +38,7 @@ Work through this list for every deployment. The step-by-step devnet commands ar
   ```
 
 - [ ] **Deploy order: hook first, then main.** `create_coin` calls the hook program to write each coin's extra-account-metas list, so the hook must exist before the first launch. The hook program has no `init` and no configuration of its own.
-- [ ] **Run `init` before making the main program immutable.** `init(operator)` must be co-signed by the program's upgrade authority. A program with no upgrade authority can never be initialized, so freezing it first locks it forever. Call `init` with the multisig as signer right after the deploy, then `set_quote` for each quote mint.
+- [ ] **Run `init` before making the main program immutable.** `init(operator)` must be co-signed by the program's upgrade authority. A program with no upgrade authority can never be initialized, so freezing it first locks it forever. Call `init` with the multisig as signer right after the deploy, then `set_quote` for each quote mint. `tamtry-solana-admin` (`solana-admin/`) builds these transactions. Pass `--dry-run` before `--send`. It refuses a mainnet RPC unless `--allow-mainnet` is set. See [README.md](README.md#solana-admin-cli).
 - [ ] **Fresh deploy only.** Coins launched by an earlier build named the old program as their hook and cannot be migrated, because the hook authority is revoked. Deploy both programs fresh; do not upgrade an existing program in place. The config account now also stores `paused` and `pause_renounced`. An initialized config from an older build is the wrong size for this program.
 
 ### Configuration
@@ -60,7 +60,7 @@ Work through this list for every deployment. The step-by-step devnet commands ar
 
 These items were checked in the repository. They are not a deployment and they are not an audit.
 
-- [x] **Automated tests.** `forge test` covers the EVM contracts. `cargo test` covers `tamtry-message`, both Solana programs (localnet), `tamtry-launch-auth`, and `tamtry-signer`. The web job lints, typechecks, tests, and builds.
+- [x] **Automated tests.** `forge test` covers the EVM contracts. `cargo test` covers `tamtry-message`, both Solana programs (localnet), `tamtry-launch-auth`, `tamtry-signer`, and `tamtry-solana-admin`. The web job lints, typechecks, tests, and builds.
 - [x] **Dependency and static-analysis CI.** `.github/workflows/security.yml` runs `cargo audit`, `npm audit` (high severity fails the job; the known moderate Solana advisories are an allowlist), and Slither. `scripts/check-slither.py` fails on a new high or medium finding in `evm/src`. The six findings it allows are reviewed false positives (WETH deposit, zero-dust equality, a reverting `receive`, and a checked `tryRecoverCalldata`).
 - [x] **Loopback operator signer.** `signer/` implements the HTTP contract in `THREAT_MODEL.md` for one chain and one key. It binds to `127.0.0.1` or `::1` only, requires a bearer, loads the key from a file or the environment, and keeps a separate append-only nonce file. The server binary still holds no operator key.
 - [x] **Web beta notice.** Every page shows "Experimental / Unaudited Beta" and says the code has not had an independent security audit. Do not use real funds.
