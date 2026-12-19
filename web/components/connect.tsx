@@ -22,9 +22,9 @@ export function ConnectButton() {
     ? shorten(publicKey.toBase58())
     : account.isConnected && account.address
       ? shorten(account.address)
-      : "Connect wallet";
+      : "Connect Wallet";
   return (
-    <button type="button" className="pill" onClick={openConnect}>
+    <button type="button" className="primary" onClick={openConnect}>
       {label}
     </button>
   );
@@ -39,6 +39,15 @@ export function ConnectModal() {
   const [walletError, setWalletError] = useState<string | null>(null);
   const [pendingSolana, setPendingSolana] = useState<WalletName | null>(null);
   const solanaWallets = sortWallets(wallets);
+
+  useEffect(() => {
+    if (!connectOpen) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") closeConnect();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [connectOpen, closeConnect]);
 
   useEffect(() => {
     if (!pendingSolana) return;
@@ -85,63 +94,67 @@ export function ConnectModal() {
   }
 
   return (
-    <div className="page veil connect-veil" role="dialog" aria-modal="true" aria-labelledby="connect-title" style={{ position: "fixed", inset: 0, zIndex: 60, overflow: "auto" }}>
-      <div className="glass" style={{ maxWidth: "36rem", margin: "8vh auto", transform: "none" }}>
-        <h2 id="connect-title" className="serif-line" style={{ fontSize: "3rem" }}>Connect</h2>
-        <p className="fine">A wallet connection is not a transaction. You will see the exact message before any signature.</p>
-        <h3>Solana</h3>
-        {solanaLive ? (
-          <div className="row-actions" style={{ flexWrap: "wrap" }}>
-            {solanaWallets.map((item) => (
-              <button
-                key={item.adapter.name}
-                type="button"
-                className="ghost"
-                disabled={connecting || pendingSolana !== null}
-                onClick={() => pickSolana(item)}
-              >
-                {item.adapter.name}
-                {item.readyState === "Installed" ? "" : " · not installed"}
-              </button>
-            ))}
-            {connected ? <button type="button" className="ghost" onClick={() => void disconnect()}>Disconnect {publicKey ? shorten(publicKey.toBase58()) : ""}</button> : null}
-          </div>
-        ) : <p className="empty">Coming soon. The Solana program and RPC are not set.</p>}
-        {solanaLive && solanaWallets.length === 0 ? <p className="empty">{noWalletMessage()}</p> : null}
-        {solanaLive && solanaWallets.length > 0 && installed.length === 0 ? <p className="fine">{noWalletMessage()}</p> : null}
-        {connecting || pendingSolana ? <p className="fine">Waiting for the wallet…</p> : null}
-        {evmChains.map((row) => {
-          const live = chainReady(config, row.id);
-          return (
-            <section key={row.id}>
-              <h3>{row.label}</h3>
-              {live ? (
-                <div className="row-actions" style={{ flexWrap: "wrap" }}>
-                  {connectors.map((connector) => (
-                    <button
-                      key={connector.uid}
-                      type="button"
-                      className="ghost"
-                      onClick={() => {
-                        setWalletError(null);
-                        void connectAsync({ connector, chainId: row.chainId }).then(
-                          () => closeConnect(),
-                          (err: unknown) => setWalletError(err instanceof Error ? err.message : "Wallet rejected the connection."),
-                        );
-                      }}
-                    >
-                      {connector.name}
-                    </button>
-                  ))}
-                  {account.isConnected ? <button type="button" className="ghost" onClick={() => disconnectEth()}>Disconnect</button> : null}
-                </div>
-              ) : <p className="empty">Coming soon. The {row.label} factory and RPC are not set.</p>}
-            </section>
-          );
-        })}
-        {walletError ? <p className="error" role="alert">{walletError}</p> : null}
-        <div className="row-actions">
-          <button type="button" className="magenta" onClick={closeConnect}>Close</button>
+    <div className="sheet-backdrop connect-veil" role="dialog" aria-modal="true" aria-labelledby="connect-title" onClick={closeConnect}>
+      <div className="connect-sheet" onClick={(event) => event.stopPropagation()}>
+        <div className="sheet-header">
+          <h2 id="connect-title">Connect Wallet</h2>
+          <p className="fine">A wallet connection is not a transaction. You will see the exact message before any signature.</p>
+        </div>
+        <div className="sheet-body">
+          <h3>Solana</h3>
+          {solanaLive ? (
+            <div className="wallet-list">
+              {solanaWallets.map((item) => (
+                <button
+                  key={item.adapter.name}
+                  type="button"
+                  className="ghost"
+                  disabled={connecting || pendingSolana !== null}
+                  onClick={() => pickSolana(item)}
+                >
+                  <span>{item.adapter.name}</span>
+                  <span className="fine">{item.readyState === "Installed" ? "Installed" : "Not installed"}</span>
+                </button>
+              ))}
+              {connected ? <button type="button" className="ghost" onClick={() => void disconnect()}>Disconnect {publicKey ? shorten(publicKey.toBase58()) : ""}</button> : null}
+            </div>
+          ) : <p className="empty">Coming soon. The Solana program and RPC are not set.</p>}
+          {solanaLive && solanaWallets.length === 0 ? <p className="empty">{noWalletMessage()}</p> : null}
+          {solanaLive && solanaWallets.length > 0 && installed.length === 0 ? <p className="fine">{noWalletMessage()}</p> : null}
+          {connecting || pendingSolana ? <p className="fine">Waiting for the wallet…</p> : null}
+          {evmChains.map((row) => {
+            const live = chainReady(config, row.id);
+            return (
+              <section key={row.id}>
+                <h3>{row.label}</h3>
+                {live ? (
+                  <div className="wallet-list">
+                    {connectors.map((connector) => (
+                      <button
+                        key={connector.uid}
+                        type="button"
+                        className="ghost"
+                        onClick={() => {
+                          setWalletError(null);
+                          void connectAsync({ connector, chainId: row.chainId }).then(
+                            () => closeConnect(),
+                            (err: unknown) => setWalletError(err instanceof Error ? err.message : "Wallet rejected the connection."),
+                          );
+                        }}
+                      >
+                        {connector.name}
+                      </button>
+                    ))}
+                    {account.isConnected ? <button type="button" className="ghost" onClick={() => disconnectEth()}>Disconnect</button> : null}
+                  </div>
+                ) : <p className="empty">Coming soon. The {row.label} factory and RPC are not set.</p>}
+              </section>
+            );
+          })}
+          {walletError ? <p className="error" role="alert">{walletError}</p> : null}
+        </div>
+        <div className="sheet-footer">
+          <button type="button" className="ghost" onClick={closeConnect}>Close</button>
         </div>
       </div>
     </div>

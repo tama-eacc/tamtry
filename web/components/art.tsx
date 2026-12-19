@@ -9,7 +9,7 @@ function set(ext: string): string {
 export function Portrait({
   id,
   crop = "full",
-  alt = "White-haired cyborg in headphones, drawn in halftone ink, with a magenta emblem in the ear cup.",
+  alt = "White-haired cyborg in headphones, drawn in halftone ink.",
   sizes = "(max-width: 980px) 92vw, 42vw",
 }: {
   id?: string;
@@ -40,21 +40,9 @@ export function Portrait({
 
 export function ArtFrame({ id }: { id?: string }) {
   return (
-    <div className="torn">
+    <div className="art-frame">
       <Portrait id={id} />
-      <span className="glitch-layer glitch-cyan" aria-hidden="true" />
-      <span className="glitch-layer glitch-magenta" aria-hidden="true" />
     </div>
-  );
-}
-
-export function Shards() {
-  return (
-    <>
-      <i className="shard shard-a" />
-      <i className="shard shard-b" />
-      <i className="shard shard-c" />
-    </>
   );
 }
 

@@ -10,16 +10,19 @@ import { coinFromPath, coinRoute, parseIndexerPayload } from "@/lib/indexer";
 import { displayText, imageOk } from "@/lib/media";
 import { connectSrc, contentSecurityPolicy, headersFile, injectHashes } from "../security/policy.mjs";
 
-describe("unaudited beta notice", () => {
-  it("stays on every page and does not claim an audit", () => {
+describe("product chrome", () => {
+  it("keeps disclaimer banners out of the rendered shell and docs copy", () => {
     const shell = readFileSync(new URL("../components/shell.tsx", import.meta.url), "utf8");
     const docs = readFileSync(new URL("../lib/docs.ts", import.meta.url), "utf8");
-    expect(shell).toContain("Experimental / Unaudited Beta.");
-    expect(shell).toContain("has not had an independent security audit");
-    expect(shell).toContain("Do not use real funds.");
-    expect(shell).toContain('role="note"');
-    expect(docs).toContain("Experimental / Unaudited Beta");
-    expect(docs).toContain("Do not use real funds.");
+    const layout = readFileSync(new URL("../app/layout.tsx", import.meta.url), "utf8");
+    expect(shell).not.toContain("Experimental / Unaudited Beta");
+    expect(shell).not.toContain("has not had an independent security audit");
+    expect(shell).not.toContain("Do not use real funds.");
+    expect(shell).not.toContain("beta-banner");
+    expect(docs).not.toContain("Experimental / Unaudited Beta");
+    expect(docs).not.toContain("Do not use real funds.");
+    expect(layout).not.toContain("Experimental, unaudited beta");
+    expect(shell).toContain("ConnectButton");
   });
 });
 

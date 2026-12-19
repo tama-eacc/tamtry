@@ -54,5 +54,7 @@ describe("square image crop", () => {
     expect(crop).toContain("Cancel");
     expect(crop).toContain("Reset");
     expect(crop).toContain("canvas");
+    expect(crop).toContain("crop-stage");
+    expect(crop).not.toContain("crop-preview");
   });
 });

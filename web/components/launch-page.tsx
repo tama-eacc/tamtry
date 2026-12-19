@@ -7,7 +7,6 @@ import { useConnection, useSignMessage, useSwitchChain, useWriteContract } from 
 import { createPublicClient, http, isAddress, type Address, type Hex } from "viem";
 import { Portrait } from "@/components/art";
 import { ImageCropDialog } from "@/components/image-crop";
-import { LatticeMark } from "@/components/logo";
 import { SummaryDialog, type SummaryRow } from "@/components/dialog";
 import { useConnectModal } from "@/components/providers";
 import { parseAddress } from "@/lib/address";
@@ -376,26 +375,24 @@ export function LaunchPage() {
 
   return (
     <div className="page">
-      <div className="page-word" aria-hidden="true">LAUNCH</div>
+      <div className="launch-shell">
+      <div className="page-head">
+        <p className="kicker">Launch</p>
+        <h1>Create a coin</h1>
+      </div>
       <div className="launch-layout">
-        <div className="folio launch-rail">
-          <ol className="stepper">
-            {["01 Identity", "02 Pair", "03 Review"].map((label, index) => (
-              <li key={label}>
-                <button type="button" aria-current={step === index ? "step" : undefined} onClick={() => setStep(index)}>{label}</button>
-              </li>
+        <form className="launch-card" onSubmit={(event) => { event.preventDefault(); void launch(); }}>
+          <div className="stepper" role="tablist" aria-label="Launch steps">
+            {["Identity", "Pair", "Review"].map((label, index) => (
+              <button key={label} type="button" aria-current={step === index ? "step" : undefined} onClick={() => setStep(index)}>{label}</button>
             ))}
-          </ol>
-          <div className="crosshair" aria-hidden="true" />
-          <LatticeMark className="rail-mark" size={36} />
-          <p className="rail-tag">Tamtry · SOL / EVM · Building</p>
-        </div>
-        <form className="glass launch-card" onSubmit={(event) => { event.preventDefault(); void launch(); }}>
+          </div>
           <label className="field"><span>Name</span><input value={name} maxLength={64} onChange={(event) => setName(event.target.value)} autoComplete="off" /></label>
           <label className="field"><span>Ticker</span><input value={ticker} maxLength={10} onChange={(event) => setTicker(event.target.value)} autoComplete="off" /></label>
           <p className="stored">Stored as {storedName ?? "—"} / {storedTicker ?? "—"}</p>
           <label className="field"><span>Image upload</span><input type="file" accept="image/png,image/jpeg,image/webp,image/gif" onChange={(event) => { onFile(event.target.files?.[0] ?? null); event.target.value = ""; }} /></label>
-          {preview ? <button type="button" className="ghost" onClick={() => setCropSrc(preview)}>Adjust image</button> : null}
+          {preview ? <p className="stored">Image ready. Choose another file to replace it.</p> : null}
+          {preview ? <button type="button" className="ghost adjust-image" onClick={() => setCropSrc(preview)}>Adjust image</button> : null}
           <label className="field"><span>Whole supply</span><input value={supply} inputMode="numeric" onChange={(event) => setSupply(event.target.value)} /></label>
           <label className="field"><span>Metadata URI</span><input value={uri} onChange={(event) => setUri(event.target.value)} placeholder="https://" /></label>
           <label className="field">
@@ -409,10 +406,12 @@ export function LaunchPage() {
           <label className="field"><span>Deposit amount</span><input value={deposit} inputMode="decimal" onChange={(event) => setDeposit(event.target.value)} /></label>
           <div className="switch" style={{ flexWrap: "wrap" }}>
             <span className="fine">Chain</span>
-            <button type="button" className={chain === "solana" ? "magenta" : "ghost"} onClick={() => { setChain("solana"); setQuoteIndex(0); setStep(0); }}>SOL</button>
-            {chainChoices.map((row) => (
-              <button key={row.id} type="button" className={chain === row.id ? "magenta" : "ghost"} onClick={() => { setChain(row.id); setQuoteIndex(0); setStep(1); }}>{shortChain(row.id)}</button>
-            ))}
+            <div className="segmented">
+              <button type="button" aria-pressed={chain === "solana"} className={chain === "solana" ? "is-active" : undefined} onClick={() => { setChain("solana"); setQuoteIndex(0); setStep(0); }}>SOL</button>
+              {chainChoices.map((row) => (
+                <button key={row.id} type="button" aria-pressed={chain === row.id} className={chain === row.id ? "is-active" : undefined} onClick={() => { setChain(row.id); setQuoteIndex(0); setStep(1); }}>{shortChain(row.id)}</button>
+              ))}
+            </div>
           </div>
           {step === 2 ? (
             <>
@@ -438,7 +437,7 @@ export function LaunchPage() {
           ) : null}
           {error ? <p className="error" role="alert">{error}</p> : null}
           <div className="row-actions">
-            <button type="submit" className="magenta" disabled={busy}>{busy ? "Working" : "Launch →"}</button>
+            <button type="submit" className="primary" disabled={busy}>{busy ? "Working" : "Launch"}</button>
           </div>
           {!live ? <p className="fine">Coming soon. Addresses for this chain are not set, so the button will not open a wallet.</p> : null}
         </form>
@@ -449,6 +448,7 @@ export function LaunchPage() {
           ) : <Portrait id="launch" />}</div>
           <strong>${storedTicker ?? "COIN"}</strong>
         </aside>
+      </div>
       </div>
       {cropSrc ? (
         <ImageCropDialog

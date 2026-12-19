@@ -13,13 +13,14 @@ export function HoldersPage() {
   const demo = demoCoins(config.demo);
   return (
     <div className="page">
-      <div className="page-word" aria-hidden="true">HOLD</div>
       <div className="prose">
-        <p className="kicker">Positions</p>
-        <h1 className="display-line" style={{ fontSize: "clamp(3rem, 8vw, 6rem)" }}>What you hold.</h1>
+        <div className="page-head">
+          <p className="kicker">Positions</p>
+          <h1>Holders</h1>
+        </div>
         <p>Claims are per coin. This page does not invent balances. Open a coin to read the holder record, then claim from there.</p>
         {!connected ? (
-          <button type="button" className="magenta" onClick={openConnect}>Connect wallet</button>
+          <p className="page-actions"><button type="button" className="primary" onClick={openConnect}>Connect Wallet</button></p>
         ) : (
           <p className="fine">
             Connected {solana.publicKey ? solana.publicKey.toBase58() : eth.address}. An indexer is required to list every coin in a wallet. None is configured, so there is no position table.
