@@ -307,6 +307,35 @@ img { max-width: 100%; }
   pointer-events: none;
 }
 .veil { background: rgba(243, 238, 228, 0.82); }
+.crop-card { max-width: 42rem; margin: 6vh auto; transform: none; }
+.crop-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 8.5rem;
+  gap: 0.8rem;
+  align-items: start;
+  margin: 0.8rem 0;
+}
+.crop-stage, .crop-preview {
+  position: relative;
+  overflow: hidden;
+  background: #efe6d4;
+  border: 1px solid var(--line);
+  touch-action: none;
+  user-select: none;
+}
+.crop-stage { width: min(100%, 320px); aspect-ratio: 1; cursor: grab; }
+.crop-preview { width: 8.5rem; aspect-ratio: 1; }
+.crop-stage img, .crop-preview img {
+  position: absolute;
+  left: 0;
+  top: 0;
+  max-width: none;
+  pointer-events: none;
+}
+.crop-card input[type="range"] { min-height: 44px; padding: 0; }
+@media (max-width: 980px) {
+  .crop-layout { grid-template-columns: 1fr; }
+}
 .launch-rail { position: relative; left: auto; top: auto; bottom: auto; height: auto; width: 7rem; }
 .shard-a { width: 26%; height: 16%; right: 8%; top: 14%; transform: rotate(8deg) translate(4px, -2px); clip-path: polygon(22% 0, 100% 18%, 74% 100%, 0 68%); }
 .shard-b { width: 18%; height: 22%; left: 6%; bottom: 18%; transform: rotate(-14deg) translate(-3px, 4px); clip-path: polygon(0 22%, 72% 0, 100% 64%, 28% 100%); }
@@ -478,6 +507,12 @@ img { max-width: 100%; }
   position: relative;
   min-height: calc(100svh - 8rem);
   overflow: visible;
+}
+.page.connect-veil, .page.crop-veil {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  overflow: auto;
 }
 .page-word {
   position: absolute;

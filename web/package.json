@@ -8,7 +8,7 @@
     "npm": "10.9.9"
   },
   "scripts": {
-    "dev": "next dev",
+    "dev": "next dev --webpack",
     "build": "NEXT_TELEMETRY_DISABLED=1 next build --webpack && NODE_ENV=production node scripts/write-headers.mjs && NODE_ENV=production node scripts/csp-hashes.mjs",
     "lint": "eslint .",
     "typecheck": "tsc --noEmit",

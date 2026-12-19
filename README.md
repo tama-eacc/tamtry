@@ -277,10 +277,12 @@ npm run build      # static export to web/out
 ```bash
 cd web
 cp .env.example .env.local        # fill in public values, or set NEXT_PUBLIC_TAMTRY_DEMO=1 to browse with DEMO rows
-npm run dev                       # http://localhost:3000
+npm run dev                       # webpack dev server at http://localhost:3000
 ```
 
-With `NEXT_PUBLIC_TAMTRY_DEMO=1` and no chain variables you can explore the interface; wallets are never asked to sign for an unconfigured chain. A production `npm run build` rejects localhost URLs by design.
+`npm run dev` uses webpack so the Solana client fallbacks in `next.config.ts` apply. Next.js 16 defaults to Turbopack, which refuses to start while that webpack config is present. Development CSP allows the Next.js refresh runtime; production CSP stays hash-only.
+
+With `NEXT_PUBLIC_TAMTRY_DEMO=1` and no chain variables you can explore the interface; wallets are never asked to sign for an unconfigured chain. A production `npm run build` rejects localhost URLs by design. After the chain variables are set, **Connect wallet** opens the wallet list and connects the wallet you pick. On Launch, an uploaded coin image opens a square crop tool before it is used as the preview.
 
 ### 2. Launch authorization server
 
