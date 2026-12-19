@@ -1,6 +1,6 @@
 "use client";
 
-import { useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
+import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import {
   CROP_VIEW,
   clampPan,
@@ -27,6 +27,14 @@ export function ImageCropDialog({ src, onApply, onCancel }: CropDialogProps) {
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const ready = size.width > 0 && size.height > 0;
+
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") onCancel();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onCancel]);
 
   function applyPan(nextX: number, nextY: number, nextZoom = zoom) {
     if (!ready) return;
@@ -80,70 +88,56 @@ export function ImageCropDialog({ src, onApply, onCancel }: CropDialogProps) {
     }
   }
 
-  const rect = ready ? cropSourceRect(size.width, size.height, CROP_VIEW, zoom, panX, panY) : null;
-  const previewScale = rect ? CROP_VIEW / rect.sw : 1;
-
   return (
-    <div className="page veil crop-veil" role="dialog" aria-modal="true" aria-labelledby="crop-title" style={{ position: "fixed", inset: 0, zIndex: 60, overflow: "auto" }}>
-      <div className="glass crop-card">
-        <h2 id="crop-title" className="serif-line" style={{ fontSize: "2.4rem" }}>Adjust image</h2>
-        <p className="fine">Drag to frame a square crop. Zoom if you need a tighter crop.</p>
-        <div className="crop-layout">
-          <div
-            className="crop-stage"
-            onPointerDown={onPointerDown}
-            onPointerMove={onPointerMove}
-            onPointerUp={onPointerUp}
-            onPointerCancel={onPointerUp}
-          >
-            {/* eslint-disable-next-line @next/next/no-img-element -- blob source, static export has no image optimizer */}
-            <img
-              ref={imageRef}
-              src={src}
-              alt=""
-              draggable={false}
-              onLoad={(event) => {
-                setSize({
-                  width: event.currentTarget.naturalWidth,
-                  height: event.currentTarget.naturalHeight,
-                });
-              }}
-              style={ready ? imageStyle(size.width, size.height, zoom, panX, panY) : { opacity: 0 }}
-            />
-          </div>
-          <div className="crop-preview" aria-hidden="true">
-            {ready && rect ? (
-              // eslint-disable-next-line @next/next/no-img-element -- live crop preview of a blob URL
+    <div className="sheet-backdrop crop-veil" role="dialog" aria-modal="true" aria-labelledby="crop-title" onClick={onCancel}>
+      <div className="crop-card" onClick={(event) => event.stopPropagation()}>
+        <div className="sheet-header">
+          <h2 id="crop-title">Adjust image</h2>
+          <p className="fine">Drag to frame a square crop. Use zoom for a tighter crop.</p>
+        </div>
+        <div className="sheet-body">
+          <div className="crop-layout">
+            <div
+              className="crop-stage"
+              onPointerDown={onPointerDown}
+              onPointerMove={onPointerMove}
+              onPointerUp={onPointerUp}
+              onPointerCancel={onPointerUp}
+            >
+              {/* eslint-disable-next-line @next/next/no-img-element -- blob source, static export has no image optimizer */}
               <img
+                ref={imageRef}
                 src={src}
                 alt=""
                 draggable={false}
-                style={{
-                  width: `${size.width * previewScale}px`,
-                  height: `${size.height * previewScale}px`,
-                  transform: `translate(${-rect.sx * previewScale}px, ${-rect.sy * previewScale}px)`,
+                onLoad={(event) => {
+                  setSize({
+                    width: event.currentTarget.naturalWidth,
+                    height: event.currentTarget.naturalHeight,
+                  });
                 }}
+                style={ready ? imageStyle(size.width, size.height, zoom, panX, panY) : { opacity: 0 }}
               />
-            ) : null}
+            </div>
           </div>
+          <label className="field">
+            <span>Zoom</span>
+            <input
+              type="range"
+              min={1}
+              max={4}
+              step={0.01}
+              value={zoom}
+              onChange={(event) => {
+                const next = clampZoom(Number(event.target.value));
+                setZoom(next);
+                applyPan(panX, panY, next);
+              }}
+            />
+          </label>
+          {error ? <p className="error" role="alert">{error}</p> : null}
         </div>
-        <label className="field">
-          <span>Zoom</span>
-          <input
-            type="range"
-            min={1}
-            max={4}
-            step={0.01}
-            value={zoom}
-            onChange={(event) => {
-              const next = clampZoom(Number(event.target.value));
-              setZoom(next);
-              applyPan(panX, panY, next);
-            }}
-          />
-        </label>
-        {error ? <p className="error" role="alert">{error}</p> : null}
-        <div className="row-actions">
+        <div className="sheet-footer">
           <button type="button" className="ghost" onClick={() => {
             const next = resetCrop();
             setZoom(next.zoom);
@@ -151,7 +145,7 @@ export function ImageCropDialog({ src, onApply, onCancel }: CropDialogProps) {
             setPanY(next.panY);
           }}>Reset</button>
           <button type="button" className="ghost" onClick={onCancel}>Cancel</button>
-          <button type="button" className="magenta" disabled={!ready || busy} onClick={() => void apply()}>{busy ? "Working" : "Apply"}</button>
+          <button type="button" className="primary" disabled={!ready || busy} onClick={() => void apply()}>{busy ? "Working" : "Apply"}</button>
         </div>
       </div>
     </div>

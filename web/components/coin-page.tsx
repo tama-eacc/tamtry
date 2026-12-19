@@ -6,8 +6,7 @@ import { useEffect, useState } from "react";
 import { usePathname } from "next/navigation";
 import { useConnection } from "wagmi";
 import { createPublicClient, http, isAddress, type Address } from "viem";
-import { ArtFrame, Bolt, Shards } from "@/components/art";
-import { LatticeMark } from "@/components/logo";
+import { ArtFrame, Bolt } from "@/components/art";
 import { SummaryDialog, type SummaryRow } from "@/components/dialog";
 import { useConnectModal } from "@/components/providers";
 import { parseAddress } from "@/lib/address";
@@ -195,43 +194,31 @@ export function CoinPage() {
 
   return (
     <div className="page">
-      <div className="page-word" aria-hidden="true">{displayText(pool?.ticker || "COIN", 10)}</div>
-      <aside className="folio">
-        <div>No.<br />001</div>
-        <div className="rule" />
-        <div>SOL<br />EVM</div>
-        <div className="rule" />
-        <div>3% fee<br />→ 30% holders</div>
-        <div className="crosshair" aria-hidden="true" />
-        <LatticeMark className="rail-mark" size={36} />
-        <p className="rail-tag">Tamtry · SOL / EVM · Building</p>
-      </aside>
       <div className="coin-layout">
-        <div className="hero-art coin-art">
-          <Shards />
+        <div className="coin-art">
           <ArtFrame id="coin" />
         </div>
         <div className="coin-center">
           <p className="kicker">{pool?.source === "demo" ? "DEMO — not a market" : pool?.source === "chain" ? "On chain" : "No pool yet"}</p>
+          <h1 className="coin-title">${displayText(pool?.ticker || "COIN", 10)}</h1>
           <Bolt />
-          <h1 className="neon">${displayText(pool?.ticker || "COIN", 10)}</h1>
           <p className="fine">{pool?.source === "chain" ? "Spot from reserves. The line is empty until trades are indexed." : "No trades yet."}</p>
-          <div className="torn-row">
-            <article className="scrap">
+          <div className="stat-row">
+            <article className="stat-card">
               <span>Your hold weight</span>
               <strong>{weight}</strong>
               <div className="meter" aria-hidden="true"><i style={{ left: `${progress}%` }} /></div>
               <span>1× → 2×</span>
             </article>
-            <article className="scrap">
+            <article className="stat-card">
               <span>Claimable rewards</span>
               <strong>{pool?.claimable !== null && pool?.claimable !== undefined ? formatUnits(pool.claimable, pool.quoteDecimals, 4) : "—"}</strong>
-              <button type="button" onClick={() => void previewAction("claim")}>Claim</button>
+              <button type="button" className="ghost" onClick={() => void previewAction("claim")}>Claim</button>
             </article>
-            <article className="scrap">
-              <span>Buyback & burn chest</span>
+            <article className="stat-card">
+              <span>Buyback and burn chest</span>
               <strong>{pool && pool.source !== "empty" ? formatUnits(pool.buyback, pool.quoteDecimals, 4) : "—"}</strong>
-              <button type="button" onClick={() => void previewAction("crank")}>Crank</button>
+              <button type="button" className="ghost" onClick={() => void previewAction("crank")}>Crank</button>
             </article>
           </div>
           <p className="fine guarantee">{DESIGN_GUARANTEE}. A live launch revokes the mint and leaves liquidity in the pool.</p>
@@ -242,10 +229,13 @@ export function CoinPage() {
             <button type="button" className="ghost" onClick={() => void previewAction("creator")}>Creator claim</button>
           ) : null}
         </div>
-        <form className="glass swap-card" onSubmit={(event) => { event.preventDefault(); void previewAction("swap"); }}>
+        <form className="swap-card" onSubmit={(event) => { event.preventDefault(); void previewAction("swap"); }}>
           <div className="switch">
-            <h2 className="serif-line" style={{ fontSize: "2.6rem", margin: 0 }}>Buy / Sell</h2>
-            <button type="button" className="ghost" onClick={() => setSide(side === "buy" ? "sell" : "buy")}>{side}</button>
+            <h2>Trade</h2>
+            <div className="segmented">
+              <button type="button" aria-pressed={side === "buy"} className={side === "buy" ? "is-active" : undefined} onClick={() => setSide("buy")}>Buy</button>
+              <button type="button" aria-pressed={side === "sell"} className={side === "sell" ? "is-active" : undefined} onClick={() => setSide("sell")}>Sell</button>
+            </div>
           </div>
           <label className="field"><span>Amount</span><input value={amount} inputMode="decimal" onChange={(event) => setAmount(event.target.value)} /></label>
           <p className="fine">3% fee · min out {floor?.toString() ?? "—"}</p>
@@ -261,7 +251,7 @@ export function CoinPage() {
           <p className="fine">The wallet opens only if this minute has not passed since you asked to swap.</p>
           {error ? <p className="error" role="alert">{error}</p> : null}
           {note ? <p className="fine">{note}</p> : null}
-          <button className="magenta" type="submit" style={{ width: "100%" }}>Swap →</button>
+          <button className="primary" type="submit" style={{ width: "100%" }}>Swap</button>
         </form>
       </div>
       {prompt ? <SummaryDialog title={prompt.title} rows={prompt.rows} body={prompt.body} onClose={() => setPrompt(null)} /> : null}

@@ -32,18 +32,22 @@ export function SummaryDialog({
   }, []);
   return (
     <dialog ref={ref} aria-labelledby="summary-title" onCancel={(event) => { event.preventDefault(); onClose(); }}>
-      <h2 id="summary-title" className="display-line" style={{ fontSize: "2.4rem" }}>{title}</h2>
-      {rows.map(([label, value]) => (
-        <div className="summary-row" key={label}>
-          <span>{label}</span>
-          <span>{value}</span>
-        </div>
-      ))}
-      {body ? <pre>{body}</pre> : null}
-      <div className="row-actions">
+      <div className="sheet-header">
+        <h2 id="summary-title">{title}</h2>
+      </div>
+      <div className="sheet-body">
+        {rows.map(([label, value]) => (
+          <div className="summary-row" key={label}>
+            <span>{label}</span>
+            <span>{value}</span>
+          </div>
+        ))}
+        {body ? <pre>{body}</pre> : null}
+      </div>
+      <div className="sheet-footer">
         <button type="button" className="ghost" onClick={onClose}>Close</button>
         {confirmLabel && onConfirm ? (
-          <button type="button" className="magenta" disabled={busy} onClick={onConfirm}>{confirmLabel}</button>
+          <button type="button" className="primary" disabled={busy} onClick={onConfirm}>{confirmLabel}</button>
         ) : null}
       </div>
     </dialog>

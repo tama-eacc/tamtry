@@ -34,15 +34,16 @@ export function ExplorePage({ coins }: { coins: ListedCoin[] }) {
       : null;
   return (
     <div className="page">
-      <div className="page-word" aria-hidden="true">EXPLORE</div>
       <div className="prose">
-        <p className="kicker">Coins</p>
-        <h1 className="display-line" style={{ fontSize: "clamp(3rem, 8vw, 6rem)" }}>The board.</h1>
+        <div className="page-head">
+          <p className="kicker">Coins</p>
+          <h1>Explore</h1>
+        </div>
         <label className="field">
           <span>Open an address</span>
           <input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Mint or 0x address" />
         </label>
-        {directHref ? <a className="magenta" href={directHref} style={{ display: "inline-grid", placeItems: "center", marginBottom: "1rem" }}>Open</a> : null}
+        {directHref ? <a className="primary" href={directHref} style={{ display: "inline-flex", marginBottom: "1rem" }}>Open</a> : null}
         {listed.length ? (
           <div className="grid-coins">
             {listed.map((coin) => (
