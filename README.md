@@ -63,7 +63,7 @@ How a launch works:
 
 | Chain | Id / cluster | Notes |
 |-|-|-|
-| Solana | `mainnet`, `devnet`, `localnet` (one cluster per program build) | Mint address ends in `tagc`. |
+| Solana | `mainnet`, `devnet`, `localnet` (one cluster per program build) | Instant random mint. A `tagc` suffix is optional vanity. |
 | Robinhood Chain | 4663 | Coin address ends in `7a6c`. |
 | BNB Smart Chain | 56 (testnet 97) | Coin address ends in `7a6c`. |
 | Base | 8453 (Sepolia 84532) | Coin address ends in `7a6c`. |
@@ -383,7 +383,7 @@ You need for each EVM testnet:
 4. Call `init(operator)` once, before you make the program immutable. A program with no upgrade authority can no longer be initialized. The multisig is the `--keypair` signer and pays for the config account. The program's upgrade authority co-signs with `--upgrade-authority` (pass the same file twice when one key fills both roles). `operator` must differ from the multisig. The program rejects `init` from anyone else, so nobody can claim the config between your deploy and your `init`. Then call `set-quote` for each quote mint (for example WSOL). Build the CLI with `cargo build --locked --release -p tamtry-solana-admin` and run the [Solana admin CLI](#solana-admin-cli). Print the transaction with `--dry-run` before you pass `--send`.
 5. Create the address lookup table described in `web/scripts/address-lookup-table.md`. Run `node web/scripts/print-address-lookup-table.mjs <PROGRAM_ID>` to print the addresses and the `solana address-lookup-table` commands. Freeze the table once it is complete.
 6. Configure the server: `solana.cluster = "devnet"`, `solana.program`, `solana.quotes`, `operator_pubkey`, and `signer_url`. The server only signs launch authorizations and does not need the hook id. Configure the web client: `NEXT_PUBLIC_SOLANA_CLUSTER=devnet`, `NEXT_PUBLIC_TAMTRY_SOLANA_RPC_URL`, `NEXT_PUBLIC_TAMTRY_SOLANA_PROGRAM_ID`, `NEXT_PUBLIC_TAMTRY_SOLANA_HOOK_PROGRAM_ID`, `NEXT_PUBLIC_TAMTRY_OPERATOR_PUBKEY`, `NEXT_PUBLIC_TAMTRY_SOLANA_QUOTES`, and `NEXT_PUBLIC_SOLANA_ADDRESS_LOOKUP_TABLE`.
-7. Launch a test coin from the web client with a devnet wallet. The mint keypair must have an address ending in `tagc`; the web client grinds it in a same-origin browser worker (`web/workers/tagc.worker.ts`), so a launch can take a while on a slow device.
+7. Launch a test coin from the web client with a devnet wallet. The web client generates a random mint keypair in the browser. Grinding a `tagc` suffix is optional (`web/workers/tagc.worker.ts`) and does not block launch.
 
 Mainnet deployment is out of scope for this guide. It additionally needs hardware-backed multisigs for the owner and fee roles, a KMS/HSM operator signer, monitoring of the operator events, and an independent security audit. See `SPEC.md` ("Before mainnet"). The admin CLI refuses a mainnet RPC unless you pass `--allow-mainnet`.
 

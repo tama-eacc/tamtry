@@ -40,7 +40,7 @@ pub struct SignFields {
     pub pair_deposit: u64,
     pub expiry: i64,
     pub nonce_hex: String,
-    /// Canonical coin text. Suffix `tagc` or `7a6c` is checked on this string.
+    /// Canonical coin text. EVM coins must end in `7a6c`. A Solana `tagc` suffix is optional.
     pub coin_display: String,
     /// Metadata URI whose SHA-256 is inside the canonical preimage.
     pub metadata_uri: String,

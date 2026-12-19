@@ -98,7 +98,7 @@ A systemd unit can use `EnvironmentFile=/etc/tamtry/signer.env` with mode `0600`
 
 ## Checks before a signature
 
-The list in `THREAT_MODEL.md` ("What the remote signer must check") is what this process enforces: bearer, re-encoded payload, pinned chain and program, coin suffix (`tagc` on Solana, `7a6c` on EVM), stored-form name and ticker, supply bounds, non-zero deposit, expiry in `(now, now + 600 seconds]` on this machine's clock, quote allowlist, and a fresh durable nonce.
+The list in `THREAT_MODEL.md` ("What the remote signer must check") is what this process enforces: bearer, re-encoded payload, pinned chain and program, canonical coin text (`7a6c` suffix on EVM; Solana `tagc` is optional), stored-form name and ticker, supply bounds, non-zero deposit, expiry in `(now, now + 600 seconds]` on this machine's clock, quote allowlist, and a fresh durable nonce.
 
 ## Build
 

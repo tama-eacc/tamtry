@@ -368,7 +368,7 @@ Before signing, the signer must:
    `84532`, every `eip155:` id, and every other chain id. The metadata URI
    must be `https://` or `ipfs://` and cannot contain
    `@`, whitespace, a double quote, angle brackets, a backslash, or a backtick.
-4. Require the coin text to end in `tagc`.
+4. Require the coin text to be the canonical base58 encoding of the coin key. A `tagc` suffix is optional vanity and is not required.
 5. Require the stored-form name and ticker: name is trimmed printable ASCII,
    lowercased, length 1..=32; ticker is `A-Z` and `0-9`, length 1..=10.
 6. Require supply in `1_000_000..=1_000_000_000_000` and a non-zero deposit

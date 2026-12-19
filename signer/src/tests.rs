@@ -451,6 +451,57 @@ fn expiry_supply_quote_suffix_and_digest_are_strict() {
 }
 
 #[test]
+fn solana_signer_accepts_a_mint_without_tagc() {
+    let fix = Fixture::solana();
+    let coin_bytes = [4u8; 32];
+    let display = bs58::encode(coin_bytes).into_string();
+    assert!(!display.ends_with("tagc"));
+    let program = [9u8; 32];
+    let creator = [1u8; 32];
+    let pair = [3u8; 32];
+    let nonce = [21u8; 32];
+    let expiry = NOW + 60;
+    let canonical = canonical_message(
+        "solana-devnet",
+        &program,
+        &creator,
+        &coin_bytes,
+        &pair,
+        "doge",
+        "DOGE",
+        URI,
+        1_000_000,
+        50,
+        expiry,
+        &nonce,
+    );
+    let payload = authorization_hash(&canonical);
+    let body = serde_json::json!({
+        "message_hex": hex_encode(&canonical),
+        "payload_hex": hex_encode(&payload),
+        "fields": {
+            "domain": "Tamtry Launchpad",
+            "version": 2,
+            "chain_id": "solana-devnet",
+            "program_hex": hex_encode(&program),
+            "creator_hex": hex_encode(&creator),
+            "coin_hex": hex_encode(&coin_bytes),
+            "pair_hex": hex_encode(&pair),
+            "name": "doge",
+            "ticker": "DOGE",
+            "supply": 1_000_000,
+            "pair_deposit": 50,
+            "expiry": expiry,
+            "nonce_hex": hex_encode(&nonce),
+            "coin_display": display,
+            "metadata_uri": URI
+        }
+    })
+    .to_string();
+    assert_eq!(post(&fix.engine, body.as_bytes(), NOW).status, 200);
+}
+
+#[test]
 fn replay_is_refused_after_restart_and_a_cap_stops_the_second_nonce() {
     let fix = Fixture::solana();
     let body = solana_request(NOW + 60, [14u8; 32], "doge");
