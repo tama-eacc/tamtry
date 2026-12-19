@@ -1,9 +1,17 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useWallet } from "@solana/wallet-adapter-react";
+import type { WalletName } from "@solana/wallet-adapter-base";
 import { useConnect, useConnection, useDisconnect } from "wagmi";
 import { advertisedEvmChains, chainReady } from "@/lib/config";
+import {
+  blockedWalletMessage,
+  noWalletMessage,
+  sortWallets,
+  walletConnectMessage,
+  walletIsConnectable,
+} from "@/lib/wallet-connect";
 import { useConnectModal } from "@/components/providers";
 
 export function ConnectButton() {
@@ -24,30 +32,84 @@ export function ConnectButton() {
 
 export function ConnectModal() {
   const { config, connectOpen, closeConnect } = useConnectModal();
-  const { wallets, select, connected, disconnect, publicKey } = useWallet();
+  const { wallets, select, connect, connecting, connected, disconnect, publicKey, wallet } = useWallet();
   const { connectAsync, connectors } = useConnect();
   const account = useConnection();
   const { disconnect: disconnectEth } = useDisconnect();
   const [walletError, setWalletError] = useState<string | null>(null);
+  const [pendingSolana, setPendingSolana] = useState<WalletName | null>(null);
+  const solanaWallets = sortWallets(wallets);
+
+  useEffect(() => {
+    if (!pendingSolana) return;
+    if (wallet?.adapter.name !== pendingSolana) return;
+    let cancelled = false;
+    void connect().then(
+      () => {
+        if (cancelled) return;
+        setPendingSolana(null);
+        closeConnect();
+      },
+      (err: unknown) => {
+        if (cancelled) return;
+        setPendingSolana(null);
+        setWalletError(walletConnectMessage(err));
+      },
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [pendingSolana, wallet, connect, closeConnect]);
+
   if (!connectOpen) return null;
   const solanaLive = chainReady(config, "solana");
   const evmChains = advertisedEvmChains(config);
+  const installed = solanaWallets.filter((item) => walletIsConnectable(item.readyState));
+
+  function pickSolana(item: (typeof solanaWallets)[number]) {
+    const name = item.adapter.name;
+    setWalletError(null);
+    if (!walletIsConnectable(item.readyState)) {
+      setWalletError(blockedWalletMessage(name, item.readyState));
+      return;
+    }
+    if (wallet?.adapter.name === name) {
+      void connect().then(
+        () => closeConnect(),
+        (err: unknown) => setWalletError(walletConnectMessage(err)),
+      );
+      return;
+    }
+    setPendingSolana(name);
+    select(name);
+  }
+
   return (
-    <div className="page veil" role="dialog" aria-modal="true" aria-labelledby="connect-title" style={{ position: "fixed", inset: 0, zIndex: 50, overflow: "auto" }}>
+    <div className="page veil connect-veil" role="dialog" aria-modal="true" aria-labelledby="connect-title" style={{ position: "fixed", inset: 0, zIndex: 60, overflow: "auto" }}>
       <div className="glass" style={{ maxWidth: "36rem", margin: "8vh auto", transform: "none" }}>
         <h2 id="connect-title" className="serif-line" style={{ fontSize: "3rem" }}>Connect</h2>
         <p className="fine">A wallet connection is not a transaction. You will see the exact message before any signature.</p>
         <h3>Solana</h3>
         {solanaLive ? (
           <div className="row-actions" style={{ flexWrap: "wrap" }}>
-            {wallets.map((wallet) => (
-              <button key={wallet.adapter.name} type="button" className="ghost" onClick={() => { select(wallet.adapter.name); closeConnect(); }}>
-                {wallet.adapter.name}
+            {solanaWallets.map((item) => (
+              <button
+                key={item.adapter.name}
+                type="button"
+                className="ghost"
+                disabled={connecting || pendingSolana !== null}
+                onClick={() => pickSolana(item)}
+              >
+                {item.adapter.name}
+                {item.readyState === "Installed" ? "" : " · not installed"}
               </button>
             ))}
             {connected ? <button type="button" className="ghost" onClick={() => void disconnect()}>Disconnect {publicKey ? shorten(publicKey.toBase58()) : ""}</button> : null}
           </div>
         ) : <p className="empty">Coming soon. The Solana program and RPC are not set.</p>}
+        {solanaLive && solanaWallets.length === 0 ? <p className="empty">{noWalletMessage()}</p> : null}
+        {solanaLive && solanaWallets.length > 0 && installed.length === 0 ? <p className="fine">{noWalletMessage()}</p> : null}
+        {connecting || pendingSolana ? <p className="fine">Waiting for the wallet…</p> : null}
         {evmChains.map((row) => {
           const live = chainReady(config, row.id);
           return (

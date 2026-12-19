@@ -6,6 +6,7 @@ import { useEffect, useRef, useState } from "react";
 import { useConnection, useSignMessage, useSwitchChain, useWriteContract } from "wagmi";
 import { createPublicClient, http, isAddress, type Address, type Hex } from "viem";
 import { Portrait } from "@/components/art";
+import { ImageCropDialog } from "@/components/image-crop";
 import { LatticeMark } from "@/components/logo";
 import { SummaryDialog, type SummaryRow } from "@/components/dialog";
 import { useConnectModal } from "@/components/providers";
@@ -74,6 +75,7 @@ export function LaunchPage() {
   const [deposit, setDeposit] = useState("");
   const [quoteIndex, setQuoteIndex] = useState(0);
   const [preview, setPreview] = useState<string | null>(null);
+  const [cropSrc, setCropSrc] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [expiry, setExpiry] = useState<number | null>(null);
   const [now, setNow] = useState(() => Math.floor(Date.now() / 1000));
@@ -151,9 +153,12 @@ export function LaunchPage() {
 
   const countdown = expiry ? Math.max(0, expiry - now) : null;
 
+  function clearCropSource() {
+    if (cropSrc && cropSrc !== preview) URL.revokeObjectURL(cropSrc);
+    setCropSrc(null);
+  }
+
   function onFile(file: File | null) {
-    if (preview) URL.revokeObjectURL(preview);
-    setPreview(null);
     if (!file) return;
     const reader = new FileReader();
     reader.onload = () => {
@@ -163,9 +168,17 @@ export function LaunchPage() {
         return;
       }
       setError(null);
-      setPreview(URL.createObjectURL(file));
+      if (cropSrc && cropSrc !== preview) URL.revokeObjectURL(cropSrc);
+      setCropSrc(URL.createObjectURL(file));
     };
     reader.readAsArrayBuffer(file);
+  }
+
+  function applyCrop(_file: File, previewUrl: string) {
+    if (preview && preview !== previewUrl) URL.revokeObjectURL(preview);
+    if (cropSrc && cropSrc !== preview && cropSrc !== previewUrl) URL.revokeObjectURL(cropSrc);
+    setPreview(previewUrl);
+    setCropSrc(null);
   }
 
   async function closeWrappedSol() {
@@ -381,7 +394,8 @@ export function LaunchPage() {
           <label className="field"><span>Name</span><input value={name} maxLength={64} onChange={(event) => setName(event.target.value)} autoComplete="off" /></label>
           <label className="field"><span>Ticker</span><input value={ticker} maxLength={10} onChange={(event) => setTicker(event.target.value)} autoComplete="off" /></label>
           <p className="stored">Stored as {storedName ?? "—"} / {storedTicker ?? "—"}</p>
-          <label className="field"><span>Image upload</span><input type="file" accept="image/png,image/jpeg,image/webp,image/gif" onChange={(event) => onFile(event.target.files?.[0] ?? null)} /></label>
+          <label className="field"><span>Image upload</span><input type="file" accept="image/png,image/jpeg,image/webp,image/gif" onChange={(event) => { onFile(event.target.files?.[0] ?? null); event.target.value = ""; }} /></label>
+          {preview ? <button type="button" className="ghost" onClick={() => setCropSrc(preview)}>Adjust image</button> : null}
           <label className="field"><span>Whole supply</span><input value={supply} inputMode="numeric" onChange={(event) => setSupply(event.target.value)} /></label>
           <label className="field"><span>Metadata URI</span><input value={uri} onChange={(event) => setUri(event.target.value)} placeholder="https://" /></label>
           <label className="field">
@@ -436,6 +450,14 @@ export function LaunchPage() {
           <strong>${storedTicker ?? "COIN"}</strong>
         </aside>
       </div>
+      {cropSrc ? (
+        <ImageCropDialog
+          key={cropSrc}
+          src={cropSrc}
+          onApply={applyCrop}
+          onCancel={() => clearCropSource()}
+        />
+      ) : null}
       {prompt ? (
         <SummaryDialog
           title={prompt.title}

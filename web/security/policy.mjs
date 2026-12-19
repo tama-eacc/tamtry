@@ -78,18 +78,26 @@ export function connectSrc(env) {
 }
 
 export function contentSecurityPolicy(env, hashes = {}) {
+  // `next dev` injects inline boot scripts and uses eval for React Refresh.
+  // Production stays hash-only: no unsafe-inline and no unsafe-eval.
+  const development = env?.NODE_ENV === "development";
   const scriptHashes = (hashes.scripts ?? []).map((h) => `'sha256-${h}'`).join(" ");
   const styleHashes = (hashes.styles ?? []).map((h) => `'sha256-${h}'`).join(" ");
-  const scriptSrc = ["'self'", scriptHashes].filter(Boolean).join(" ");
-  const styleSrc = ["'self'", styleHashes].filter(Boolean).join(" ");
-  return [
+  const scriptSrc = development
+    ? ["'self'", "'unsafe-eval'", "'unsafe-inline'", scriptHashes].filter(Boolean).join(" ")
+    : ["'self'", scriptHashes].filter(Boolean).join(" ");
+  const styleSrc = development
+    ? ["'self'", "'unsafe-inline'", styleHashes].filter(Boolean).join(" ")
+    : ["'self'", styleHashes].filter(Boolean).join(" ");
+  const connect = development ? `${connectSrc(env)} ws: wss:` : connectSrc(env);
+  const directives = [
     "default-src 'none'",
     `script-src ${scriptSrc}`,
     `style-src ${styleSrc}`,
     "style-src-attr 'unsafe-inline'",
     "img-src 'self' blob:",
     "font-src 'self'",
-    `connect-src ${connectSrc(env)}`,
+    `connect-src ${connect}`,
     "frame-src 'none'",
     "frame-ancestors 'none'",
     "object-src 'none'",
@@ -97,8 +105,10 @@ export function contentSecurityPolicy(env, hashes = {}) {
     "form-action 'self'",
     "manifest-src 'self'",
     "worker-src 'self'",
-    "upgrade-insecure-requests",
-  ].join("; ");
+  ];
+  // HTTP localhost would otherwise be upgraded and the dev server would break.
+  if (!development) directives.push("upgrade-insecure-requests");
+  return directives.join("; ");
 }
 
 export function headerPairs(env, hashes) {

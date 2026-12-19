@@ -46,6 +46,21 @@ describe("security headers", () => {
     const next = readFileSync(new URL("../next.config.ts", import.meta.url), "utf8");
     expect(next).toContain("headerPairs");
     expect(next).toContain('output: "export"');
+    const pkg = readFileSync(new URL("../package.json", import.meta.url), "utf8");
+    expect(pkg).toContain('"dev": "next dev --webpack"');
+  });
+
+  it("lets next dev hydrate without weakening the production script policy", () => {
+    const production = contentSecurityPolicy({ NODE_ENV: "production" });
+    expect(production).not.toContain("unsafe-eval");
+    expect(production).not.toMatch(/script-src[^;]*unsafe-inline/);
+    expect(production).toContain("upgrade-insecure-requests");
+    const development = contentSecurityPolicy({ NODE_ENV: "development" });
+    expect(development).toContain("unsafe-eval");
+    expect(development).toMatch(/script-src[^;]*unsafe-inline/);
+    expect(development).not.toContain("upgrade-insecure-requests");
+    expect(development).toContain("frame-ancestors 'none'");
+    expect(development).not.toMatch(/worker-src[^;]*blob:/);
   });
 
   it("adds script hashes without opening unsafe-inline", () => {
