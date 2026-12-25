@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 
 export type SummaryRow = [string, string];
 
@@ -11,7 +11,6 @@ export function SummaryDialog({
   confirmLabel,
   onConfirm,
   onClose,
-  busy,
 }: {
   title: string;
   rows: SummaryRow[];
@@ -19,9 +18,10 @@ export function SummaryDialog({
   confirmLabel?: string;
   onConfirm?: () => void;
   onClose: () => void;
-  busy?: boolean;
 }) {
   const ref = useRef<HTMLDialogElement>(null);
+  const submittedRef = useRef(false);
+  const [submitted, setSubmitted] = useState(false);
   useEffect(() => {
     const dialog = ref.current;
     if (!dialog) return;
@@ -47,7 +47,19 @@ export function SummaryDialog({
       <div className="sheet-footer">
         <button type="button" className="ghost" onClick={onClose}>Close</button>
         {confirmLabel && onConfirm ? (
-          <button type="button" className="primary" disabled={busy} onClick={onConfirm}>{confirmLabel}</button>
+          <button
+            type="button"
+            className="primary"
+            disabled={submitted}
+            onClick={() => {
+              if (submittedRef.current) return;
+              submittedRef.current = true;
+              setSubmitted(true);
+              onConfirm();
+            }}
+          >
+            {confirmLabel}
+          </button>
         ) : null}
       </div>
     </dialog>

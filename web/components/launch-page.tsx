@@ -503,13 +503,13 @@ export function LaunchPage() {
       ) : null}
       {prompt ? (
         <SummaryDialog
+          key={`${prompt.title}:${prompt.confirmLabel ?? ""}`}
           title={prompt.title}
           rows={prompt.rows}
           body={prompt.body}
           confirmLabel={prompt.confirmLabel}
           onConfirm={prompt.onConfirm}
           onClose={() => { prompt.onClose?.(); setPrompt(null); }}
-          busy={busy}
         />
       ) : null}
     </div>
