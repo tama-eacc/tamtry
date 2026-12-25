@@ -343,7 +343,7 @@ fn supply_bounds_match_the_program() {
 }
 
 #[test]
-fn wrong_suffix_is_refused_on_both_chains() {
+fn solana_accepts_a_mint_without_tagc_and_evm_still_requires_7a6c() {
     let clock = ManualClock::new(START);
     let svc = open_service(
         limits(),
@@ -353,23 +353,19 @@ fn wrong_suffix_is_refused_on_both_chains() {
         None,
     );
     let wallet = SolWallet::generate();
-    let err = sol_launch(&svc, &wallet, PROGRAM, "Doge", "DOGE", ip(1)).unwrap_err();
-    assert_eq!(err, AuthError::BadSuffix);
+    assert!(sol_launch(&svc, &wallet, PROGRAM, "Doge", "DOGE", ip(1)).is_ok());
     let err = sol_launch(&svc, &wallet, &format!("{COIN_A}X"), "Doge", "DOGE", ip(1));
     assert!(err.is_err());
     let upper = COIN_A.replace("tagc", "TAGC");
-    assert_eq!(
-        sol_launch(&svc, &wallet, &upper, "Doge", "DOGE", ip(1)).unwrap_err(),
-        AuthError::BadSuffix
-    );
+    assert!(sol_launch(&svc, &wallet, &upper, "Upper", "UPPR", ip(1)).is_ok());
     let eth = TestEth::generate();
     let display = rh_display(&eth);
     let bad = "0x0000000000000000000000000000000000007A6C";
     assert_eq!(
-        rh_launch(&svc, &eth, &display, bad, "Doge", "DOGE", ip(2)).unwrap_err(),
+        rh_launch(&svc, &eth, &display, bad, "Halo", "HALO", ip(2)).unwrap_err(),
         AuthError::BadSuffix
     );
-    assert!(rh_launch(&svc, &eth, &display, RH_COIN, "Doge", "DOGE", ip(2)).is_ok());
+    assert!(rh_launch(&svc, &eth, &display, RH_COIN, "Halo", "HALO", ip(2)).is_ok());
 }
 
 #[test]
@@ -1387,10 +1383,7 @@ fn remote_signer_requires_the_bearer_and_checks_the_message() {
         let payload = tamtry_message::authorization_hash(&rebuilt);
         let matches = hex_encode(&rebuilt) == message_hex
             && hex_encode(&payload) == payload_hex
-            && fields["coin_display"]
-                .as_str()
-                .unwrap_or("")
-                .ends_with("tagc");
+            && !fields["coin_display"].as_str().unwrap_or("").is_empty();
         let response = if ok_bearer && matches {
             let sig = operator.sign_raw(&payload).unwrap_or([0u8; 64]);
             format!("{{\"signature_hex\":\"{}\"}}", hex_encode(&sig))

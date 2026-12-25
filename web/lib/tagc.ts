@@ -10,7 +10,7 @@ function ensureHash(): void {
   hashReady = true;
 }
 
-/** Visual suffix only. The program id is the real check. */
+/** Visual suffix only. The program id is the real check. Optional vanity, not a launch requirement. */
 export function isTagcAddress(address: string): boolean {
   return address.endsWith("tagc");
 }

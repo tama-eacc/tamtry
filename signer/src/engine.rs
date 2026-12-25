@@ -245,7 +245,7 @@ fn solana_policy(
         return None;
     }
     let display = bs58::encode(coin).into_string();
-    if body.fields.coin_display != display || !display.ends_with("tagc") {
+    if body.fields.coin_display != display {
         return None;
     }
     let canonical = canonical_message(

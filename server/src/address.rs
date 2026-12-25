@@ -167,10 +167,12 @@ pub fn parse_address(chain: Chain, raw: &str) -> Result<ParsedAddress, AuthError
 }
 
 pub fn require_coin_suffix(chain: Chain, raw: &str) -> Result<(), AuthError> {
+    // Solana mints may be any valid address. The tagc suffix is optional vanity.
+    // EVM coins still have to end in 7a6c because CREATE2 grinding is cheap.
     let ok = if chain.is_evm() {
         raw.ends_with("7a6c")
     } else {
-        raw.ends_with("tagc")
+        !raw.is_empty()
     };
     if ok {
         Ok(())
@@ -270,8 +272,9 @@ mod tests {
     #[test]
     fn suffix_is_case_sensitive() {
         assert!(require_coin_suffix(Chain::Solana, "xxxtagc").is_ok());
-        assert!(require_coin_suffix(Chain::Solana, "xxxTAGC").is_err());
-        assert!(require_coin_suffix(Chain::Solana, "xxxxtagC").is_err());
+        assert!(require_coin_suffix(Chain::Solana, "xxxTAGC").is_ok());
+        assert!(require_coin_suffix(Chain::Solana, "xxxxtagC").is_ok());
+        assert!(require_coin_suffix(Chain::Solana, "").is_err());
         assert!(require_coin_suffix(Chain::Robinhood, "0xabc7a6c").is_ok());
         assert!(require_coin_suffix(Chain::Robinhood, "0xabc7A6C").is_err());
         assert!(require_coin_suffix(Chain::Robinhood, "0xabc7a6d").is_err());

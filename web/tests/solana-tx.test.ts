@@ -221,30 +221,30 @@ describe("solana transaction builders", () => {
     expect(printed).not.toContain("keys/");
   });
 
-  it("refuses a mint that does not end in tagc and a program outside the allowlist", () => {
+  it("accepts a mint that does not end in tagc and refuses a program outside the allowlist", () => {
     const { nonce, operator, message, signature } = fields();
-    expect(() =>
-      buildCreateCoinTx({
-        configuredProgram: PROGRAM,
+    const built = buildCreateCoinTx({
+      configuredProgram: PROGRAM,
       tamtryProgram: PROGRAM,
-        hookProgram: HOOK,
-        creator: CREATOR,
-        mint: CREATOR,
-        quoteMint: WSOL,
-        quoteTokenProgram: "spl",
-        wrapNative: false,
-        name: "doge",
-        ticker: "DOGE",
-        uri: "https://launch.example.invalid/m",
-        supplyWhole: 1_000_000n,
-        quoteDeposit: 1n,
-        expiry: 10n,
-        nonce,
-        operator,
-        signature,
-        message,
-      }),
-    ).toThrow(/suffix/);
+      hookProgram: HOOK,
+      creator: CREATOR,
+      mint: CREATOR,
+      quoteMint: WSOL,
+      quoteTokenProgram: "spl",
+      wrapNative: false,
+      name: "doge",
+      ticker: "DOGE",
+      uri: "https://launch.example.invalid/m",
+      supplyWhole: 1_000_000n,
+      quoteDeposit: 1n,
+      expiry: 10n,
+      nonce,
+      operator,
+      signature,
+      message,
+    });
+    const mintKey = built.transaction.instructions.at(-1)?.keys.find((key) => key.pubkey.toBase58() === CREATOR);
+    expect(mintKey?.isSigner).toBe(true);
     const foreign = new TransactionInstruction({
       programId: new PublicKey(MINT),
       keys: [],
@@ -386,12 +386,23 @@ describe("solana transaction builders", () => {
     } })).toThrow(/max/);
   });
 
-  it("wipes a mint secret that is not a tagc key", () => {
-    const secret = new Uint8Array(32).fill(9);
+  it("signs with a one-time mint that does not end in tagc and then wipes the secret", () => {
+    const mint = Keypair.generate();
+    const secret = new Uint8Array(mint.secretKey.subarray(0, 32));
+    const tx = new Transaction();
+    tx.feePayer = mint.publicKey;
+    tx.recentBlockhash = "11111111111111111111111111111111";
+    partialSignMint(tx, secret);
+    expect(secret.every((byte) => byte === 0)).toBe(true);
+    expect(tx.signatures.some((row) => row.publicKey.equals(mint.publicKey) && row.signature)).toBe(true);
+  });
+
+  it("wipes a mint secret that cannot sign", () => {
+    const secret = new Uint8Array(16).fill(9);
     const tx = new Transaction();
     tx.feePayer = Keypair.generate().publicKey;
     tx.recentBlockhash = "11111111111111111111111111111111";
-    expect(() => partialSignMint(tx, secret)).toThrow(/suffix/);
+    expect(() => partialSignMint(tx, secret)).toThrow();
     expect(secret.every((byte) => byte === 0)).toBe(true);
   });
 });

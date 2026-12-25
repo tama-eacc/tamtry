@@ -11,7 +11,11 @@ Design decisions of 2026-11-13. The four items below override any older sentence
 * The Token-2022 transfer hook and metadata on the mint are installed in `create_coin`. The hook program is the separate `tamtry-hook` program (`HOOK_PROGRAM_ID`; changed 2026-12-08, it used to be the Tamtry program itself, which made every swap a re-entrant CPI). The hook authority, metadata-pointer authority, metadata update authority, mint authority, and freeze authority do not exist after that transaction.
 * The remainder of the integer split of the fee goes to the buyback-and-burn share, not to the launchpad. The launchpad, dev, and holder shares never exceed 40% of the fee, at any amount. The four shares always sum exactly to the fee that was taken.
 * The program does not accept gas lamports and does not wrap SOL. Wrapping to WSOL, when used, is a separate earlier transaction by the creator. See the decision of 2026-11-16.
-* The operator key, which signs the cross-chain cooldown message and the proof of a ground `tagc` mint keypair, must be a multisig or a hardware wallet. It is kept separate from any server host.
+* The operator key, which signs the cross-chain cooldown message and the launch authorization for a one-time Solana mint keypair, must be a multisig or a hardware wallet. It is kept separate from any server host.
+
+Design decision of 2026-12-19. This item overrides any older sentence in this document that still requires a Solana `tagc` suffix.
+
+* A Solana mint is a one-time ed25519 keypair generated in the launcher. The `tagc` suffix is optional vanity. The operator signs any valid canonical Solana mint address. The program still checks the mint address in the authorization message.
 
 Design decisions for the swap slice, 2026-11-13:
 
@@ -30,7 +34,7 @@ Design decisions for the swap slice, 2026-11-13:
 * The trade fee is 3% of the pair asset, inside the pool. 97% of the swap value stays in the pool.
 * Of the fee: 20% launchpad, 20% coin dev, 30% holders, 30% buyback then burn. The creator does not choose the weights.
 * No share exceeds 40% of the fee. The numbers above already meet that limit. After the rounding remainder goes to the buyback, the amounts received by the launchpad, dev, and holders still never exceed 40% of the fee, at any amount.
-* A Solana mint is an ed25519 keypair whose base58 address ends exactly in `tagc`. It is used once, then discarded. Not `createAccountWithSeed`.
+* A Solana mint is a one-time ed25519 keypair. A `tagc` suffix is optional vanity. It is used once, then discarded. Not `createAccountWithSeed`.
 * An EVM coin contract address ends exactly in `7a6c` and is created with CREATE2.
 * One pair asset from that chain's whitelist.
 * Launch liquidity cannot be withdrawn. There is no function that mints more. The mint authority is revoked in the creation transaction.
@@ -83,9 +87,9 @@ The message content bound by the signature:
 
 The operator signs a 32-byte hash of that message, not the raw message. A version 2 message includes the SHA-256 of the metadata URI. The URI must be `https://` or `ipfs://`. The Solana chain id is `solana-mainnet`, `solana-devnet`, or `solana-localnet`, one per program build, and each cluster uses its own operator key. The expiry must be within 900 seconds of the chain clock. The program computes the same hash from the accounts and arguments. The program rejects a message for another program, another chain, another creator, or another coin address. A nonce can be used only once. An expired message is rejected.
 
-The operator only signs Solana addresses that end exactly in `tagc`, and EVM addresses that end exactly in `7a6c`. The Solana program does not compute base58 on chain. The EVM factory still checks itself that the CREATE2 result ends in `7a6c`.
+The operator signs any valid canonical Solana mint address, and EVM addresses that end exactly in `7a6c`. A Solana `tagc` suffix is optional vanity. The Solana program does not compute base58 on chain. The EVM factory still checks itself that the CREATE2 result ends in `7a6c`.
 
-The Solana operator key signs the cross-chain cooldown message and the proof of a ground `tagc` keypair. It must be a multisig or a hardware wallet, and be kept separate from any server host. Each EVM chain uses a different secp256k1 operator key, one EOA per chain, on a hardware wallet. It is not a hot key on the launch server host. The fee Safe is also one per chain, at least 2-of-3, and is not the operator. The operator key cannot withdraw the vault and cannot release liquidity. A leaked BSC key does not allow launches on Base. Rotation, revocation, the 48-hour delay, and `RenounceDisabled` exist on every factory. The 60-minute gap on the same chain is still checked by the program, so a second signature for the same name on the same chain still fails.
+The Solana operator key signs the cross-chain cooldown message and the launch authorization for the mint keypair. It must be a multisig or a hardware wallet, and be kept separate from any server host. Each EVM chain uses a different secp256k1 operator key, one EOA per chain, on a hardware wallet. It is not a hot key on the launch server host. The fee Safe is also one per chain, at least 2-of-3, and is not the operator. The operator key cannot withdraw the vault and cannot release liquidity. A leaked BSC key does not allow launches on Base. Rotation, revocation, the 48-hour delay, and `RenounceDisabled` exist on every factory. The 60-minute gap on the same chain is still checked by the program, so a second signature for the same name on the same chain still fails.
 
 ### EVM chains, EIP-712
 
@@ -119,7 +123,7 @@ An authorization nonce that has been sent to the signer must not be lost when th
 
 ### Solana
 
-* An ed25519 keypair from the grinder stock. The base58 suffix is exactly `tagc`, lower case.
+* An ed25519 keypair generated in the launcher. A `tagc` suffix is optional vanity, lower case when present.
 * That keypair signs the creation transaction, then is discarded. There is no copy kept on any server.
 * The supply is minted once into the pool in the same transaction.
 * The mint authority, freeze authority, hook authority, and metadata authority are revoked in the same transaction.
@@ -233,7 +237,7 @@ The program only exposes these instructions.
 | `pause` | multisig | Full emergency stop. `create_coin` and `swap` (buy and sell) fail with `Paused`. Claims, peer transfers, the buyback crank, and fee withdrawals stay open. A second call fails with `AlreadyPaused`. Fails with `PauseRenounced` after `renounce_pause`. |
 | `unpause` | multisig | Restores launches, buys, and sells. Fails with `NotPaused` when trading is already open. |
 | `renounce_pause` | multisig | Permanently disables `pause` and `unpause`. Fails with `Paused` while the protocol is paused, so the freeze cannot be locked in. Irreversible. |
-| `create_coin` | creator and `tagc` keypair | Checks the authorization, the 60-minute gap, and the whitelist. Creates the mint and the pool. Name, ticker, and URI go into the pool account. The deposit of the existing pair token is drawn from the creator's account, and the pool vault must then hold exactly the deposit. Fails with `Paused` while the protocol is paused, and with `NoOperator` while the operator is revoked. The mint, freeze, hook, and metadata authorities are revoked. The Token-2022 transfer hook and metadata are installed on the mint. |
+| `create_coin` | creator and mint keypair | Checks the authorization, the 60-minute gap, and the whitelist. Creates the mint and the pool. Name, ticker, and URI go into the pool account. The deposit of the existing pair token is drawn from the creator's account, and the pool vault must then hold exactly the deposit. Fails with `Paused` while the protocol is paused, and with `NoOperator` while the operator is revoked. The mint, freeze, hook, and metadata authorities are revoked. The Token-2022 transfer hook and metadata are installed on the mint. |
 | `swap` | anyone | Buy or sell. Takes 3% and splits it. Fails with `Paused` while the protocol is paused. The instruction reads the config account. |
 | `claim_holder` | holder | Withdraws the holder's entitlement. |
 | `claim_creator` | that coin's creator | Withdraws the 20% dev share. |
@@ -283,7 +287,7 @@ Name, ticker, and URI are stored in the pool account when the coin is created an
 
 * The 60-minute gap across chains. The program on the other chain cannot be seen. Enforcement is in the operator signer, plus the 60-minute gap on the same chain.
 * Fees on a third-party pool that uses the same mint.
-* The `tagc` suffix inside the Solana program. What the program checks is the address in the authorization message. The operator refuses addresses that are not `tagc`.
+* A Solana vanity suffix inside the program. What the program checks is the address in the authorization message. The operator accepts any valid canonical Solana mint address.
 * Registration in any third-party app.
 
 ## Out of scope for this specification

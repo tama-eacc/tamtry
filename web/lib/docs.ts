@@ -18,7 +18,7 @@ export const DOCS: { title: string; lede: string; blocks: DocBlock[] } = {
     },
     {
       heading: "What a launch fixes",
-      body: "By design (spec), not yet deployed. When a launch is live, the whole supply is minted once into the pool. There is no further mint, and liquidity is not withdrawn. Solana coins use 6 decimals and a mint that ends in tagc. EVM coins use 18 decimals and a CREATE2 address that ends in 7a6c. The pair asset uses the decimals in that chain's config: Circle USDC on Base is 6, and BNB-peg quotes are 18. The pair has to be on that chain's whitelist. The visual suffix is a brand. The factory address is the thing that cannot be faked.",
+      body: "By design (spec), not yet deployed. When a launch is live, the whole supply is minted once into the pool. There is no further mint, and liquidity is not withdrawn. Solana coins use 6 decimals and a one-time mint key generated in this browser. A tagc suffix is optional vanity. EVM coins use 18 decimals and a CREATE2 address that ends in 7a6c. The pair asset uses the decimals in that chain's config: Circle USDC on Base is 6, and BNB-peg quotes are 18. The pair has to be on that chain's whitelist. The visual suffix is a brand. The factory address is the thing that cannot be faked.",
     },
     {
       heading: "Mainnet",

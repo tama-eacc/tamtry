@@ -185,7 +185,6 @@ export function buildCreateCoinTx(args: {
   message: Uint8Array;
   lookup?: AddressLookupTableAccount;
 }): BuiltTx {
-  if (!args.mint.endsWith("tagc")) throw new Error("mint suffix");
   const programId = solanaProgramGuard(args.configuredProgram, args.tamtryProgram);
   const creator = new PublicKey(args.creator);
   const mint = new PublicKey(args.mint);
@@ -197,7 +196,7 @@ export function buildCreateCoinTx(args: {
   const summary = [
     "Ed25519 verify of the 32-byte authorization hash, inside this transaction.",
     `create_coin on program ${args.tamtryProgram}.`,
-    `Mint ${args.mint} must sign. It is the one-time tagc key, then it is discarded.`,
+    `Mint ${args.mint} must sign. It is the one-time mint key, then it is discarded.`,
     `Name ${args.name}, ticker ${args.ticker}, supply ${args.supplyWhole.toString()} whole tokens.`,
     `Deposit ${args.quoteDeposit.toString()} base units of ${args.quoteMint}.`,
     "Mint, freeze, hook, and metadata authorities are revoked in this transaction.",
@@ -284,8 +283,8 @@ export function buildWsolCloseTx(args: { tamtryProgram: string; owner: string })
 }
 
 /**
- * Signs with the one-time mint key and wipes the bytes. This is the tagc
- * mint signer from SPEC, not a wallet seed. There is no field that asks a
+ * Signs with the one-time mint key and wipes the bytes. This is a locally
+ * generated mint seed, not a wallet seed. There is no field that asks a
  * person to type a seed phrase.
  */
 export function partialSignMint(tx: Transaction | VersionedTransaction, secret: Uint8Array): void {
@@ -293,7 +292,6 @@ export function partialSignMint(tx: Transaction | VersionedTransaction, secret: 
   zeroBytes(secret);
   try {
     const key = copy.length === 64 ? Keypair.fromSecretKey(copy) : Keypair.fromSeed(copy);
-    if (!key.publicKey.toBase58().endsWith("tagc")) throw new Error("mint suffix");
     if (tx instanceof VersionedTransaction) tx.sign([key]);
     else tx.partialSign(key);
     key.secretKey.fill(0);

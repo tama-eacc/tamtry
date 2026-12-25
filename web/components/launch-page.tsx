@@ -29,7 +29,7 @@ import {
   type EvmChainId,
 } from "@/lib/normalize";
 import { exactPairApprove, quoteForMint } from "@/lib/guards";
-import { isTagcAddress, addressForSeed } from "@/lib/tagc";
+import { addressForSeed, grindTagcCandidate, isTagcAddress } from "@/lib/tagc";
 import {
   assertLookupCovers,
   buildCreateCoinTx,
@@ -84,7 +84,7 @@ export function LaunchPage() {
   const [prompt, setPrompt] = useState<Prompt | null>(null);
   const [mintAddress, setMintAddress] = useState<string | null>(null);
   const [grindTried, setGrindTried] = useState(0);
-  const [grindOn, setGrindOn] = useState(true);
+  const [grindOn, setGrindOn] = useState(false);
   const [grindEpoch, setGrindEpoch] = useState(0);
   const mintRef = useRef<{ address: string; seed: Uint8Array } | null>(null);
   const evmChain = isEvmChain(chain) ? config.evm[chain] : null;
@@ -110,7 +110,23 @@ export function LaunchPage() {
   }, []);
 
   useEffect(() => {
-    if (chain !== "solana" || !grindOn || mintRef.current) return;
+    if (chain !== "solana" || mintRef.current) return;
+    let cancelled = false;
+    queueMicrotask(() => {
+      if (cancelled || mintRef.current) return;
+      const minted = localMint();
+      if (!minted) return;
+      mintRef.current = minted;
+      setMintAddress(minted.address);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [chain, grindEpoch]);
+
+  useEffect(() => {
+    if (chain !== "solana" || !grindOn) return;
+    if (mintRef.current && isTagcAddress(mintRef.current.address)) return;
     const worker = new Worker(new URL("../workers/tagc.worker.ts", import.meta.url));
     let stopped = false;
     worker.onmessage = (event: MessageEvent<{ type?: string; tried?: number; address?: string; seed?: Uint8Array }>) => {
@@ -133,12 +149,11 @@ export function LaunchPage() {
         seed.fill(0);
         return;
       }
-      if (mintRef.current) {
-        seed.fill(0);
-        return;
-      }
+      const previous = mintRef.current;
       mintRef.current = { address, seed };
+      if (previous) previous.seed.fill(0);
       setMintAddress(address);
+      setGrindOn(false);
       if (typeof data.tried === "number") setGrindTried(data.tried);
       stopped = true;
       worker.terminate();
@@ -151,6 +166,22 @@ export function LaunchPage() {
   }, [chain, grindOn, grindEpoch]);
 
   const countdown = expiry ? Math.max(0, expiry - now) : null;
+  const mintIsTagc = mintAddress ? isTagcAddress(mintAddress) : false;
+
+  function holdMint(next: { address: string; seed: Uint8Array }) {
+    const previous = mintRef.current;
+    mintRef.current = next;
+    if (previous) previous.seed.fill(0);
+    setMintAddress(next.address);
+  }
+
+  function replaceWithRandomMint() {
+    setGrindOn(false);
+    const minted = localMint();
+    if (!minted) return;
+    holdMint(minted);
+    setGrindTried(0);
+  }
 
   function clearCropSource() {
     if (cropSrc && cropSrc !== preview) URL.revokeObjectURL(cropSrc);
@@ -254,8 +285,8 @@ export function LaunchPage() {
         return;
       }
       const held = mintRef.current;
-      if (!held || !isTagcAddress(held.address) || !config.solanaRpc || !config.solanaProgram || !config.solanaHookProgram) {
-        setError(held ? "This chain is not configured. Mainnet is not live, so signing stays closed." : "Still grinding a mint that ends in tagc. The secret stays in this browser, and nothing is sent until one is found.");
+      if (!held || !parseAddress("solana", held.address) || !config.solanaRpc || !config.solanaProgram || !config.solanaHookProgram) {
+        setError(held ? "This chain is not configured. Mainnet is not live, so signing stays closed." : "A local mint is not ready yet. The secret stays in this browser.");
         return;
       }
       const listed = quoteForMint(quote.address, config.solanaQuotes);
@@ -429,11 +460,23 @@ export function LaunchPage() {
             <p className="fine">
               {mintAddress
                 ? `Local mint ${mintAddress}. The secret stays in this browser and is wiped after it signs.`
-                : `Looking for a mint that ends in tagc. Tried ${grindTried.toLocaleString()}. The key never leaves this browser.`}
+                : "Preparing a local mint. The secret stays in this browser."}
             </p>
           ) : null}
-          {chain === "solana" && !mintAddress ? (
-            <button type="button" className="ghost" onClick={() => setGrindOn((on) => !on)}>{grindOn ? "Pause grind" : "Resume grind"}</button>
+          {chain === "solana" && grindOn && !mintIsTagc ? (
+            <p className="fine">Looking for a mint that ends in tagc. Tried {grindTried.toLocaleString()}. Launch can continue with the random mint. The key never leaves this browser.</p>
+          ) : null}
+          {chain === "solana" && mintAddress && !grindOn && !mintIsTagc ? (
+            <button type="button" className="ghost" onClick={() => { setGrindTried(0); setGrindOn(true); }}>Grind tagc suffix (optional)</button>
+          ) : null}
+          {chain === "solana" && grindOn ? (
+            <div className="row-actions">
+              <button type="button" className="ghost" onClick={() => setGrindOn(false)}>Cancel grind</button>
+              <button type="button" className="ghost" onClick={() => replaceWithRandomMint()}>Use random mint</button>
+            </div>
+          ) : null}
+          {chain === "solana" && mintAddress && !grindOn && mintIsTagc ? (
+            <button type="button" className="ghost" onClick={() => replaceWithRandomMint()}>Use random mint</button>
           ) : null}
           {error ? <p className="error" role="alert">{error}</p> : null}
           <div className="row-actions">
@@ -471,6 +514,21 @@ export function LaunchPage() {
       ) : null}
     </div>
   );
+}
+
+function localMint(): { address: string; seed: Uint8Array } | null {
+  const candidate = grindTagcCandidate();
+  try {
+    const address = addressForSeed(candidate.seed);
+    if (address !== candidate.address) {
+      candidate.seed.fill(0);
+      return null;
+    }
+    return { address, seed: candidate.seed };
+  } catch {
+    candidate.seed.fill(0);
+    return null;
+  }
 }
 
 function shortChain(id: EvmChainId): string {
@@ -710,7 +768,6 @@ async function prepareSolana(args: {
   if (listed.decimals !== args.quote.decimals || listed.tokenProgram !== args.quote.tokenProgram || listed.wrapNative !== args.quote.wrapNative) {
     throw new Error("Pair asset is not on the configured whitelist.");
   }
-  if (!isTagcAddress(args.mintAddress)) throw new Error("Mint suffix");
   const creator = parseAddress("solana", args.creator);
   const coin = parseAddress("solana", args.mintAddress);
   const pair = parseAddress("solana", listed.address);
